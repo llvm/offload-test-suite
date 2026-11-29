@@ -49,8 +49,8 @@ Buffers:
     Stride: 16
     Data: [ 0.5, 0.5, 0.5, 0.5,
             0.5, 0.5, 0.5, 0.625,
-            -0.75, 0.8, 0.9770508, -0.75352037,
-            0, 0.6875, -0.5625, 0.65536,
+            0.75, 0.8, 0.9770508, 0.75352037,
+            0, 0.6875, 0.5625, 0.65536,
             0.5, 0.5, 0.9770508, 0.65536 ]
   - Name: ExponentOut
     Format: Float32
@@ -102,8 +102,7 @@ DescriptorSets:
 # XFAIL: Clang
 
 # Bug https://github.com/microsoft/DirectXShaderCompiler/issues/9155
-# XFAIL: DXC && DirectX
-# XFAIL: DXC && Metal
+# XFAIL: DXC && Vulkan
 
 # RUN: split-file %s %t
 # RUN: %dxc_target -T cs_6_3 -Fo %t.o %t/source.hlsl
