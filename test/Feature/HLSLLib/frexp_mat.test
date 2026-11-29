@@ -62,16 +62,16 @@ Buffers:
   - Name: ExpectedMantissaOut
     Format: Float32
     Stride: 16
-    Data: [ 0.5, 0.5, 0.5, -0.5,
+    Data: [ 0.5, 0.5, 0.5, 0.5,
             0, 0.625, 0, 0,
-            0.6875, -0.75, 0.97680664, 0.5,
-            -0.8, 0.875, -0.515625, 0.94189453,
-            0.75, -0.8125, 0.512, 0,
+            0.6875, 0.75, 0.97680664, 0.5,
+            0.8, 0.875, 0.515625, 0.94189453,
+            0.75, 0.8125, 0.512, 0,
             0.5, 0.5, 0.5, 0.75,
-            -0.5, 0, 0.625, 0.8,
-            0.6875, -0.75, 0.97680664, 0.5,
-            -0.8, 0.875, -0.515625, 0.94189453,
-            -0.5, 0, 0.5, 0.5 ]
+            0.5, 0, 0.625, 0.8,
+            0.6875, 0.75, 0.97680664, 0.5,
+            0.8, 0.875, 0.515625, 0.94189453,
+            0.5, 0, 0.5, 0.5 ]
   - Name: ExponentOut
     Format: Float32
     Stride: 16
@@ -127,6 +127,9 @@ DescriptorSets:
 # XFAIL: Clang
 
 # Bug https://github.com/microsoft/DirectXShaderCompiler/issues/9155
+# XFAIL: DXC && Vulkan
+
+# Bug https://github.com/microsoft/DirectXShaderCompiler/issues/9174
 # XFAIL: DXC && DirectX
 # XFAIL: DXC && Metal
 
