@@ -186,8 +186,10 @@ Results:
 # Bug https://github.com/llvm/llvm-project/issues/235930
 # XFAIL: Clang && (DirectX || Metal)
 
+# Unimplemented: https://github.com/llvm/llvm-project/issues/247251
+# XFAIL: Vulkan
+
 # REQUIRES: Double
-# UNSUPPORTED: Vulkan
 # RUN: split-file %s %t
 # RUN: %dxc_target -T cs_6_5 -Fo %t.o %t/source.hlsl
 # RUN: %offloader %t/pipeline.yaml %t.o
