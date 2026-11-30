@@ -208,7 +208,8 @@ Results:
 # XFAIL: Clang && (DirectX || Metal)
 
 # Unimplemented: https://github.com/llvm/llvm-project/issues/247251
-# XFAIL: Vulkan
+# XFAIL: Clang && Vulkan
+# UNSUPPORTED: DXC && Vulkan
 
 # REQUIRES: Double
 # RUN: split-file %s %t
