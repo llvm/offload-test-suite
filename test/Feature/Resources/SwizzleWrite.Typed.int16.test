@@ -92,7 +92,10 @@ DescriptorSets:
 # XFAIL: Metal
 
 # Bug: https://github.com/llvm/offload-test-suite/issues/1762
-# XFAIL: DirectX && (Intel || NV)
+# XFAIL: DirectX && Intel
+
+# Bug: https://github.com/llvm/offload-test-suite/issues/1767
+# XFAIL: DirectX && NV
 
 # RUN: split-file %s %t
 # RUN: %dxc_target -enable-16bit-types -T cs_6_5 -Fo %t.o %t/source.hlsl
