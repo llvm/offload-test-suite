@@ -185,6 +185,8 @@ Results:
 
 # Unimplemented: https://github.com/llvm/llvm-project/issues/247251
 # XFAIL: Clang && Vulkan
+
+# DXC does not support fp64 typed resources on Vulkan
 # UNSUPPORTED: DXC && Vulkan
 
 # REQUIRES: Double
