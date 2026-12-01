@@ -130,9 +130,6 @@ Results:
 ...
 #--- end
 
-# Bug https://github.com/llvm/llvm-project/issues/235930
-# XFAIL: Clang && (DirectX || Metal)
-
 # Bug https://github.com/microsoft/DirectXShaderCompiler/issues/8615
 # XFAIL: DXC && Vulkan
 

@@ -191,9 +191,6 @@ Results:
 ...
 #--- end
 
-# Bug https://github.com/llvm/llvm-project/issues/235930
-# XFAIL: Clang && (DirectX || Metal)
-
 # REQUIRES: Int64
 # REQUIRES: Int64TypedResources
 # REQUIRES: Int64SampledTextures

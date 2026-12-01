@@ -204,9 +204,6 @@ Results:
 ...
 #--- end
 
-# Bug https://github.com/llvm/llvm-project/issues/235930
-# XFAIL: Clang && (DirectX || Metal)
-
 # Unimplemented: https://github.com/llvm/llvm-project/issues/247251
 # XFAIL: Clang && Vulkan
 # UNSUPPORTED: DXC && Vulkan

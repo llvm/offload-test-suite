@@ -124,9 +124,6 @@ Results:
 ...
 #--- end
 
-# Bug https://github.com/llvm/llvm-project/issues/235930
-# XFAIL: Clang && (DirectX || Metal)
-
 # Unimplemented: https://github.com/llvm/offload-test-suite/issues/1039
 # XFAIL: Metal
 
