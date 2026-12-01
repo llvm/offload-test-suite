@@ -2,6 +2,7 @@
 struct VSOutput {
   float4 Pos : SV_Position;
   half X : ATTR0;
+  float P : PIXEL;
 };
 
 VSOutput main(float2 Position : POSITION) {
@@ -9,6 +10,7 @@ VSOutput main(float2 Position : POSITION) {
   O.Pos = float4(Position, 0, 1);
   // Pixel x coordinate of this vertex in the 1x1 render target.
   O.X = (half)((Position.x + 1) / 2);
+  O.P = (Position.x + 1) / 2;
   return O;
 }
 
@@ -17,6 +19,8 @@ struct PSInput {
   float4 Pos : SV_Position;
   uint SampleIndex : SV_SampleIndex;
   half X : ATTR0;
+  // The pixel x coordinate at this sample's position.
+  sample float P : PIXEL;
 };
 
 // The half result is widened to float (exact) so the buffer stays 32-bit.
@@ -27,7 +31,7 @@ float4 main(PSInput I) : SV_Target {
   // Evaluate at the next sample; Ref holds each sample's own x position.
   uint J = (I.SampleIndex + 1) % 4;
   Out[J] = EvaluateAttributeAtSample(I.X, J);
-  Ref[I.SampleIndex] = I.Pos.x;
+  Ref[I.SampleIndex] = I.P;
   return 0;
 }
 
@@ -106,6 +110,9 @@ Results:
 # DXC's SPIR-V backend emits InterpolateAt* on 16-bit floats, which is
 # invalid SPIR-V.
 # XFAIL: DXC && Vulkan
+
+# NVIDIA returns 0 for EvaluateAttributeAtSample on 16-bit inputs.
+# XFAIL: NV && DirectX
 
 # REQUIRES: Half && SampleRateShading && (!Vulkan || VulkanStorageInputOutput16)
 

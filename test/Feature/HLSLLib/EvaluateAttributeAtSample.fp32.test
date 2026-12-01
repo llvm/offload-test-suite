@@ -5,6 +5,7 @@ struct VSOutput {
   float2 V2 : ATTR1;
   float3 V3 : ATTR2;
   float4 V4 : ATTR3;
+  float2 P : PIXEL;
 };
 
 VSOutput main(float2 Position : POSITION) {
@@ -16,6 +17,7 @@ VSOutput main(float2 Position : POSITION) {
   O.V2 = P + float2(2, 3);
   O.V3 = P.xyx + float3(4, 5, 6);
   O.V4 = P.xyxy + float4(7, 8, 9, 10);
+  O.P = P;
   return O;
 }
 
@@ -27,6 +29,7 @@ struct PSInput {
   float2 V2 : ATTR1;
   float3 V3 : ATTR2;
   float4 V4 : ATTR3;
+  sample float2 P : PIXEL;
 };
 
 RWStructuredBuffer<float4> Out : register(u0);
@@ -42,7 +45,7 @@ float4 main(PSInput I) : SV_Target {
   Out[Base + 3] = EvaluateAttributeAtSample(I.V4, J);
 
   // Each sample writes the attribute values at its own sample position.
-  float2 Q = I.Pos.xy;
+  float2 Q = I.P;
   Base = I.SampleIndex * 4;
   Ref[Base + 0] = float4(Q.x + 1, 0, 0, 0);
   Ref[Base + 1] = float4(Q + float2(2, 3), 0, 0);
@@ -116,11 +119,11 @@ Results:
 ...
 #--- end
 
-# SV_SampleIndex makes the shader run per sample, with SV_Position at the
-# sample. Sample locations are not portable, so each sample writes the values
-# at its own position to Ref, and evaluates the attributes at the next sample
-# into Out. The 4x sample positions are distinct, so returning the plain input
-# (the value at the current sample) fails.
+# SV_SampleIndex makes the shader run per sample. Sample locations are not
+# portable, so each sample writes the values at its own position, read from a
+# sample-interpolated attribute, to Ref, and evaluates the attributes at the
+# next sample into Out. The 4x sample positions are distinct, so returning the
+# plain input (the value at the current sample) fails.
 
 # Unimplemented https://github.com/llvm/llvm-project/issues/99109
 # XFAIL: Clang
