@@ -5,7 +5,7 @@ struct VSOutput {
   float2 V2 : ATTR1;
   float3 V3 : ATTR2;
   float4 V4 : ATTR3;
-  float2 P : PIXEL;
+  sample float2 P : PIXEL;
 };
 
 VSOutput main(float2 Position : POSITION) {

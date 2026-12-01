@@ -2,7 +2,7 @@
 struct VSOutput {
   float4 Pos : SV_Position;
   half X : ATTR0;
-  float P : PIXEL;
+  sample float P : PIXEL;
 };
 
 VSOutput main(float2 Position : POSITION) {
