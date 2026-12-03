@@ -40,6 +40,10 @@ add_offloadtest_library(API
 
 target_include_directories(OffloadTestAPI SYSTEM BEFORE ${api_headers})
 
+if (WIN32 AND NOT WARP_VERSION STREQUAL "System")
+  target_compile_definitions(OffloadTestAPI PRIVATE OFFLOADTEST_USE_WARP)
+endif()
+
 target_link_libraries(OffloadTestAPI INTERFACE LLVMSupport LLVMObject OffloadTestSupport ${api_libraries})
 if (TARGET DIRECTX_HEADERS)
   add_dependencies(OffloadTestAPI DIRECTX_HEADERS)
