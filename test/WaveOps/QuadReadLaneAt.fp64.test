@@ -30,7 +30,7 @@ Buffers:
     FillSize: 512
     FillValue: 1
 Results:
-  - Result: ScalarAndVectors
+  - Result: QRLA_Result
     Rule: BufferExact
     Actual: Out
     Expected: Expected
