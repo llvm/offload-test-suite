@@ -83,9 +83,6 @@ DescriptorSets: []
 # SV_CullDistance: whole-primitive culling. A primitive is dropped before
 # rasterization when, for some component, every vertex carries a negative
 # value. Tracked under https://github.com/llvm/wg-hlsl/issues/25.
-# Clang's HLSL frontend does not yet lower SV_CullDistance on either the
-# DXIL or SPIR-V path.
-# XFAIL: Clang
 # Metal Shading Language has no cull_distance attribute (only clip_distance,
 # per the MSL Specification at
 # https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
