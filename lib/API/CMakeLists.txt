@@ -40,6 +40,7 @@ add_offloadtest_library(API
 
 target_include_directories(OffloadTestAPI SYSTEM BEFORE ${api_headers})
 
+# Enable explicit loading of the packaged WARP DLL unless System is selected.
 if (WIN32 AND NOT WARP_VERSION STREQUAL "System")
   target_compile_definitions(OffloadTestAPI PRIVATE OFFLOADTEST_USE_WARP)
 endif()
