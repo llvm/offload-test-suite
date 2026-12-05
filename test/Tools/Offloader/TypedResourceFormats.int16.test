@@ -1,0 +1,196 @@
+#--- source.hlsl
+// Exercise each signed/unsigned R16, RG16 and RGBA16 format as a typed
+// buffer and a texture, alternating SRV and UAV resource kinds.
+Buffer<int16_t> InI : register(t0);
+RWTexture2D<int16_t> OutI : register(u1);
+Texture2D<int16_t2> InI2 : register(t2);
+RWBuffer<int16_t2> OutI2 : register(u3);
+Buffer<int16_t4> InI4 : register(t4);
+RWTexture2D<int16_t4> OutI4 : register(u5);
+Texture2D<uint16_t> InU : register(t6);
+RWBuffer<uint16_t> OutU : register(u7);
+Buffer<uint16_t2> InU2 : register(t8);
+RWTexture2D<uint16_t2> OutU2 : register(u9);
+Texture2D<uint16_t4> InU4 : register(t10);
+RWBuffer<uint16_t4> OutU4 : register(u11);
+
+[numthreads(2,1,1)]
+void main(uint3 ID : SV_DispatchThreadID) {
+  uint I = ID.x;
+  OutI[uint2(I, 0)] = InI[I];
+  OutI2[I] = InI2[uint2(I, 0)];
+  OutI4[uint2(I, 0)] = InI4[I];
+  OutU[I] = InU[uint2(I, 0)];
+  OutU2[uint2(I, 0)] = InU2[I];
+  OutU4[I] = InU4[uint2(I, 0)];
+}
+
+//--- pipeline.yaml
+---
+Shaders:
+  - Stage: Compute
+    Entry: main
+Buffers:
+  - Name: InI
+    Format: Int16
+    Channels: 1
+    Data: [ -7, 9 ]
+  - Name: OutI
+    Format: Int16
+    Channels: 1
+    OutputProps: { Width: 2, Height: 1, Depth: 1 }
+    FillSize: 4
+  - Name: ExpectedI
+    Format: Int16
+    Channels: 1
+    Data: [ -7, 9 ]
+  - Name: InI2
+    Format: Int16
+    Channels: 2
+    OutputProps: { Width: 2, Height: 1, Depth: 1 }
+    Data: [ -11, 13, 17, -19 ]
+  - Name: OutI2
+    Format: Int16
+    Channels: 2
+    FillSize: 8
+  - Name: ExpectedI2
+    Format: Int16
+    Channels: 2
+    Data: [ -11, 13, 17, -19 ]
+  - Name: InI4
+    Format: Int16
+    Channels: 4
+    Data: [ 1, -2, 3, -4, -5, 6, -7, 8 ]
+  - Name: OutI4
+    Format: Int16
+    Channels: 4
+    OutputProps: { Width: 2, Height: 1, Depth: 1 }
+    FillSize: 16
+  - Name: ExpectedI4
+    Format: Int16
+    Channels: 4
+    Data: [ 1, -2, 3, -4, -5, 6, -7, 8 ]
+  - Name: InU
+    Format: UInt16
+    Channels: 1
+    OutputProps: { Width: 2, Height: 1, Depth: 1 }
+    Data: [ 513, 1025 ]
+  - Name: OutU
+    Format: UInt16
+    Channels: 1
+    FillSize: 4
+  - Name: ExpectedU
+    Format: UInt16
+    Channels: 1
+    Data: [ 513, 1025 ]
+  - Name: InU2
+    Format: UInt16
+    Channels: 2
+    Data: [ 257, 513, 769, 1025 ]
+  - Name: OutU2
+    Format: UInt16
+    Channels: 2
+    OutputProps: { Width: 2, Height: 1, Depth: 1 }
+    FillSize: 8
+  - Name: ExpectedU2
+    Format: UInt16
+    Channels: 2
+    Data: [ 257, 513, 769, 1025 ]
+  - Name: InU4
+    Format: UInt16
+    Channels: 4
+    OutputProps: { Width: 2, Height: 1, Depth: 1 }
+    Data: [ 30001, 40001, 50001, 60001, 101, 202, 303, 404 ]
+  - Name: OutU4
+    Format: UInt16
+    Channels: 4
+    FillSize: 16
+  - Name: ExpectedU4
+    Format: UInt16
+    Channels: 4
+    Data: [ 30001, 40001, 50001, 60001, 101, 202, 303, 404 ]
+Results:
+  - Result: Int16
+    Rule: BufferExact
+    Actual: OutI
+    Expected: ExpectedI
+  - Result: Int16x2
+    Rule: BufferExact
+    Actual: OutI2
+    Expected: ExpectedI2
+  - Result: Int16x4
+    Rule: BufferExact
+    Actual: OutI4
+    Expected: ExpectedI4
+  - Result: UInt16
+    Rule: BufferExact
+    Actual: OutU
+    Expected: ExpectedU
+  - Result: UInt16x2
+    Rule: BufferExact
+    Actual: OutU2
+    Expected: ExpectedU2
+  - Result: UInt16x4
+    Rule: BufferExact
+    Actual: OutU4
+    Expected: ExpectedU4
+DescriptorSets:
+  - Resources:
+    - Name: InI
+      Kind: Buffer
+      DirectXBinding: { Register: 0, Space: 0 }
+      VulkanBinding: { Binding: 0 }
+    - Name: OutI
+      Kind: RWTexture2D
+      DirectXBinding: { Register: 1, Space: 0 }
+      VulkanBinding: { Binding: 1 }
+    - Name: InI2
+      Kind: Texture2D
+      DirectXBinding: { Register: 2, Space: 0 }
+      VulkanBinding: { Binding: 2 }
+    - Name: OutI2
+      Kind: RWBuffer
+      DirectXBinding: { Register: 3, Space: 0 }
+      VulkanBinding: { Binding: 3 }
+    - Name: InI4
+      Kind: Buffer
+      DirectXBinding: { Register: 4, Space: 0 }
+      VulkanBinding: { Binding: 4 }
+    - Name: OutI4
+      Kind: RWTexture2D
+      DirectXBinding: { Register: 5, Space: 0 }
+      VulkanBinding: { Binding: 5 }
+    - Name: InU
+      Kind: Texture2D
+      DirectXBinding: { Register: 6, Space: 0 }
+      VulkanBinding: { Binding: 6 }
+    - Name: OutU
+      Kind: RWBuffer
+      DirectXBinding: { Register: 7, Space: 0 }
+      VulkanBinding: { Binding: 7 }
+    - Name: InU2
+      Kind: Buffer
+      DirectXBinding: { Register: 8, Space: 0 }
+      VulkanBinding: { Binding: 8 }
+    - Name: OutU2
+      Kind: RWTexture2D
+      DirectXBinding: { Register: 9, Space: 0 }
+      VulkanBinding: { Binding: 9 }
+    - Name: InU4
+      Kind: Texture2D
+      DirectXBinding: { Register: 10, Space: 0 }
+      VulkanBinding: { Binding: 10 }
+    - Name: OutU4
+      Kind: RWBuffer
+      DirectXBinding: { Register: 11, Space: 0 }
+      VulkanBinding: { Binding: 11 }
+...
+#--- end
+
+# Vulkan rejects 16-bit texture and typed buffer elements.
+# UNSUPPORTED: Vulkan
+# REQUIRES: Int16
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -enable-16bit-types -T cs_6_5 -Fo %t.o %t/source.hlsl
+# RUN: %offloader --validation-layer %t/pipeline.yaml %t.o
