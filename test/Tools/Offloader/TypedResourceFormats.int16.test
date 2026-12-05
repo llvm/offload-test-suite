@@ -187,6 +187,8 @@ DescriptorSets:
 ...
 #--- end
 
+# Vulkan rejects 16-bit texture and typed buffer elements.
+# UNSUPPORTED: Vulkan
 # REQUIRES: Int16
 
 # RUN: split-file %s %t
