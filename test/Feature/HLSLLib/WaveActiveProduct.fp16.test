@@ -1,5 +1,8 @@
 # REQUIRES: Half
 
+# Bug: https://github.com/llvm/offload-test-suite/issues/1785
+# XFAIL: Metal
+
 # RUN: split-file %S/Inputs/WaveActiveProduct.test %t
 # RUN: %dxc_target -T cs_6_5 -enable-16bit-types -DTYPE=float16_t \
 # RUN:   -Fo %t.o %t/source.hlsl

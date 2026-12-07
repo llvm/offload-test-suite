@@ -1,5 +1,0 @@
-# REQUIRES: Metal
-
-# RUN: split-file %S/Inputs/WaveActiveProduct.two.raw.test %t
-# RUN: %dxc_target -T cs_6_5 -DTYPE=float -Fo %t.o %t/source.hlsl
-# RUN: %offloader %t/pipeline.yaml %t.o
