@@ -4,8 +4,8 @@
 # Bug: https://github.com/microsoft/DirectXShaderCompiler/issues/7093
 # XFAIL: DXC && Vulkan
 
-# Bug: https://github.com/llvm/offload-test-suite/issues/1720
-# XFAIL: WARP && DirectX && host-x86_64
+# https://github.com/llvm/offload-test-suite/issues/1720
+# XFAIL: WARP && DirectX && host-x86_64 && AVX512
 
 # RUN: split-file %S/Inputs/WaveMultiPrefixSum.test %t
 # RUN: split-file %S/Inputs/WaveMultiPrefixSum.fp.test %t
