@@ -1,0 +1,110 @@
+#--- source.hlsl
+
+// Runs a full-wave product before the same call with only lane 0 active.
+// The raw single-lane result compares with zero to force a value dump.
+
+StructuredBuffer<float> Inputs : register(t0);
+RWStructuredBuffer<float> RawFullWave : register(u1);
+RWStructuredBuffer<float> RawSingleLane : register(u2);
+RWStructuredBuffer<uint> OutSingleLane : register(u3);
+
+[numthreads(128, 1, 1)]
+void main(uint3 TID : SV_GroupThreadID) {
+  uint Lane = WaveGetLaneIndex();
+  TYPE Value = Lane < 2 ? TYPE(Inputs[Lane]) : TYPE(1);
+  TYPE FullWave = WaveActiveProduct(Value);
+  RawFullWave[TID.x] = float(FullWave);
+
+  bool Passed = true;
+  if (Lane == 0) {
+    TYPE SingleLane = WaveActiveProduct(Value);
+    if (TID.x == 0)
+      RawSingleLane[0] = float(SingleLane);
+    Passed = SingleLane == TYPE(Inputs[0]);
+  }
+  OutSingleLane[TID.x] = Passed;
+}
+
+//--- pipeline.yaml
+
+---
+Shaders:
+  - Stage: Compute
+    Entry: main
+Buffers:
+  - Name: Inputs
+    Format: Float32
+    Stride: 4
+    Data: [ -1.5, -0.5 ]
+  - Name: RawFullWave
+    Format: Float32
+    Stride: 4
+    FillSize: 512
+    FillValue: 137
+  - Name: ExpectedFullWave
+    Format: Float32
+    Stride: 4
+    FillSize: 512
+    FillValue: 0.75
+  - Name: RawSingleLane
+    Format: Float32
+    Stride: 4
+    FillSize: 4
+    FillValue: 137
+  - Name: RawZero
+    Format: Float32
+    Stride: 4
+    FillSize: 4
+  - Name: OutSingleLane
+    Format: UInt32
+    Stride: 4
+    FillSize: 512
+  - Name: Expected
+    Format: UInt32
+    Stride: 4
+    FillSize: 512
+    FillValue: 1
+Results:
+  - Result: FullWave
+    Rule: BufferExact
+    Actual: RawFullWave
+    Expected: ExpectedFullWave
+  - Result: RawSingleLane
+    Rule: BufferExact
+    Actual: RawSingleLane
+    Expected: RawZero
+  - Result: SingleLane
+    Rule: BufferExact
+    Actual: OutSingleLane
+    Expected: Expected
+DescriptorSets:
+  - Resources:
+    - Name: Inputs
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: RawFullWave
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+    - Name: RawSingleLane
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 2
+        Space: 0
+      VulkanBinding:
+        Binding: 2
+    - Name: OutSingleLane
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 3
+        Space: 0
+      VulkanBinding:
+        Binding: 3
+...
