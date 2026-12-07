@@ -1,7 +1,9 @@
-#include "OffloadMigration.h"
+#include "Support/OffloadMigration.h"
 
 #include "API/Device.h"
 #include "API/FormatConversion.h"
+
+#include "llvm/ADT/STLForwardCompat.h"
 
 namespace offloadtest {
 
@@ -17,8 +19,18 @@ static BufferUsage bufferUsageFromResourceKind(ResourceKind Kind) {
     return BufferUsage::Storage;
   case ResourceKind::ConstantBuffer:
     return BufferUsage::ConstantBuffer;
+  case ResourceKind::Texture1D:
+  case ResourceKind::RWTexture1D:
+  case ResourceKind::Texture1DArray:
+  case ResourceKind::RWTexture1DArray:
   case ResourceKind::Texture2D:
   case ResourceKind::RWTexture2D:
+  case ResourceKind::Texture2DArray:
+  case ResourceKind::RWTexture2DArray:
+  case ResourceKind::Texture3D:
+  case ResourceKind::RWTexture3D:
+  case ResourceKind::TextureCube:
+  case ResourceKind::TextureCubeArray:
   case ResourceKind::Sampler:
   case ResourceKind::SampledTexture2D:
   case ResourceKind::AccelerationStructure:
@@ -37,7 +49,7 @@ static BufferShaderAccessType bufferShaderAccessTypeFromResourceKind(
         toFormat(Resource.BufferPtr->Format, Resource.BufferPtr->Channels);
     if (!FmtOrErr) {
       printf("Invalid format! FMT: %d, CHANNELS: %d\n",
-             static_cast<int>(Resource.BufferPtr->Format),
+             llvm::to_underlying(Resource.BufferPtr->Format),
              Resource.BufferPtr->Channels);
       assert(false && "Invalid format.");
     }
@@ -52,8 +64,18 @@ static BufferShaderAccessType bufferShaderAccessTypeFromResourceKind(
   case ResourceKind::RWByteAddressBuffer:
   case ResourceKind::ConstantBuffer:
     return BufferShaderAccessType::Raw;
+  case ResourceKind::Texture1D:
+  case ResourceKind::RWTexture1D:
+  case ResourceKind::Texture1DArray:
+  case ResourceKind::RWTexture1DArray:
   case ResourceKind::Texture2D:
   case ResourceKind::RWTexture2D:
+  case ResourceKind::Texture2DArray:
+  case ResourceKind::RWTexture2DArray:
+  case ResourceKind::Texture3D:
+  case ResourceKind::RWTexture3D:
+  case ResourceKind::TextureCube:
+  case ResourceKind::TextureCubeArray:
   case ResourceKind::Sampler:
   case ResourceKind::SampledTexture2D:
   case ResourceKind::AccelerationStructure:
@@ -64,11 +86,8 @@ static BufferShaderAccessType bufferShaderAccessTypeFromResourceKind(
 }
 
 static llvm::Expected<std::unique_ptr<AccelerationStructure>>
-createAS(Device &Dev, Resource &R) {
-  assert(R.TLASPtr && "AS resource must be resolved to a TLAS");
-  assert(R.getArraySize() == 1 && "AS arrays not yet supported");
-  auto SizesOrErr =
-      Dev.getTLASBuildSizes(static_cast<uint32_t>(R.TLASPtr->Instances.size()));
+createAS(Device &Dev, uint32_t InstanceCount) {
+  auto SizesOrErr = Dev.getTLASBuildSizes(InstanceCount);
   if (!SizesOrErr)
     return SizesOrErr.takeError();
   return Dev.createTLAS(*SizesOrErr);
@@ -81,8 +100,7 @@ llvm::Error copyBackResource(offloadtest::ComputeEncoder &ReadbackEncoder,
       if (RS.Readback == nullptr)
         continue;
 
-      if (auto Err =
-              ReadbackEncoder.copyTextureToBuffer(*RS.Texture, *RS.Readback))
+      if (auto Err = ReadbackEncoder.copyTextureToBuffer(*RS.Tex, *RS.Readback))
         return Err;
     }
   } else if (R.first->isBuffer()) {
@@ -91,14 +109,14 @@ llvm::Error copyBackResource(offloadtest::ComputeEncoder &ReadbackEncoder,
         continue;
 
       if (auto Err = ReadbackEncoder.copyBufferToBuffer(
-              *RS.Buffer, 0, *RS.Readback, 0, RS.Buffer->getSizeInBytes()))
+              *RS.Buf, 0, *RS.Readback, 0, RS.Buf->getSizeInBytes()))
         return Err;
 
-      if (!RS.Buffer->getDesc().HasCounter)
+      if (!RS.Buf->getDesc().HasCounter)
         continue;
 
-      if (auto Err = ReadbackEncoder.copyCounterToBuffer(*RS.Buffer,
-                                                         *RS.CounterReadback))
+      if (auto Err =
+              ReadbackEncoder.copyCounterToBuffer(*RS.Buf, *RS.CounterReadback))
         return Err;
     }
   }
@@ -122,22 +140,9 @@ llvm::Error readBack(Device &Dev, Pipeline &P, SharedInvocationState &IS) {
       const void *DataPtr = *DataPtrOrErr;
 
       if (R.first->isTexture()) {
-        const TextureCreateDesc &Desc = RSIt->Texture->getDesc();
-        const uint32_t SrcStrideInBytes =
-            Dev.getTextureUploadRowStrideInBytes(Desc);
-        const uint32_t DstStrideInBytes =
-            Desc.Width * getFormatSizeInBytes(Desc.Fmt);
-        assert(DstStrideInBytes <= SrcStrideInBytes &&
-               "Destination should not have padding and thus should be <= "
-               "than SrcStride where we do expect potential padding.");
-        uint8_t *Dst = (uint8_t *)DataIt->get();
-        const uint8_t *Src = (const uint8_t *)DataPtr;
-
-        for (uint32_t Y = 0; Y < Desc.Height; ++Y) {
-          memcpy(Dst, Src, DstStrideInBytes);
-          Dst += DstStrideInBytes;
-          Src += SrcStrideInBytes;
-        }
+        const TextureUploadLayout Layout =
+            Dev.getTextureUploadLayout(RSIt->Tex->getDesc());
+        copyTextureLayoutToPacked(DataIt->get(), DataPtr, Layout);
       } else {
         memcpy(DataIt->get(), DataPtr, R.first->size());
       }
@@ -176,8 +181,8 @@ llvm::Error readBack(Device &Dev, Pipeline &P, SharedInvocationState &IS) {
     return DataPtrOrErr.takeError();
   const void *Mapped = *DataPtrOrErr;
 
-  const uint32_t SrcStrideInBytes =
-      Dev.getTextureUploadRowStrideInBytes(IS.RenderTarget->getDesc());
+  const uint32_t SrcStrideInBytes = Dev.getTextureUploadRowStrideInBytes(
+      IS.readbackSourceTexture().getDesc());
 
   P.Bindings.RTargetBufferPtr->copyFromTexture(Mapped, SrcStrideInBytes);
   IS.RTReadback->unmap();
@@ -268,12 +273,16 @@ llvm::Error createResources(Device &Dev, Pipeline &P,
       CreateDesc.Backing =
           R.IsReserved ? MemoryBacking::Sparse : MemoryBacking::Automatic;
       CreateDesc.Usage = TextureUsage::Sampled;
-      if (R.Kind == ResourceKind::RWTexture2D)
+      if (R.isReadWrite())
         CreateDesc.Usage |= TextureUsage::Storage;
       CreateDesc.Fmt = *FormatOrErr;
       CreateDesc.Width = R.BufferPtr->OutputProps.Width;
       CreateDesc.Height = R.BufferPtr->OutputProps.Height;
-      CreateDesc.MipLevels = 1;
+      CreateDesc.Depth = R.BufferPtr->OutputProps.Depth;
+      CreateDesc.MipLevels = R.BufferPtr->OutputProps.MipLevels;
+      CreateDesc.Dim = R.getTextureDimension();
+      CreateDesc.ArraySlices = R.getTextureArraySlices();
+      CreateDesc.IsArray = R.isTextureArray();
 
       for (auto &Data : R.BufferPtr->Data) {
         std::unique_ptr<offloadtest::Buffer> UploadBuffer;
@@ -291,7 +300,7 @@ llvm::Error createResources(Device &Dev, Pipeline &P,
           Texture = std::move(*TextureOrErr);
         } else {
           auto TextureOrErr =
-              createTextureWithData(Dev, "Texture", CreateDesc, Data.get(),
+              createTextureWithData(Dev, R.Name, CreateDesc, Data.get(),
                                     R.size(), Enc.get(), &UploadBuffer);
           if (!TextureOrErr)
             return TextureOrErr.takeError();
@@ -317,17 +326,38 @@ llvm::Error createResources(Device &Dev, Pipeline &P,
         ResBundle.push_back(std::move(RSet));
       }
     } else if (R.isAccelerationStructure()) {
-      auto ASOrErr = createAS(Dev, R);
-      if (!ASOrErr)
-        return ASOrErr.takeError();
-      ResBundle.emplace_back(ASOrErr->get());
-      auto Inserted =
-          IS.TLASes.try_emplace(R.TLASPtr->Name, std::move(*ASOrErr));
+      assert(R.TLASPtr && "AS resource must be resolved to a TLAS");
+      const TLASDesc &TD = *R.TLASPtr;
+      llvm::SmallVector<std::unique_ptr<AccelerationStructure>> Handles;
+      Handles.reserve(TD.ArraySize);
+      for (uint32_t Elt = 0; Elt < TD.ArraySize; ++Elt) {
+        auto ASOrErr =
+            createAS(Dev, static_cast<uint32_t>(TD.Instances[Elt].size()));
+        if (!ASOrErr)
+          return ASOrErr.takeError();
+        ResBundle.emplace_back(ASOrErr->get());
+        Handles.push_back(std::move(*ASOrErr));
+      }
+      auto Inserted = IS.TLASes.try_emplace(TD.Name, std::move(Handles));
       assert(Inserted.second && "TLAS bound to multiple resources NYI");
       (void)Inserted;
+    } else if (R.isSampler()) {
+      const SamplerCreateDesc Desc = {
+          R.SamplerPtr->MinFilter,    R.SamplerPtr->MagFilter,
+          R.SamplerPtr->Address,      R.SamplerPtr->MinLOD,
+          R.SamplerPtr->MaxLOD,       R.SamplerPtr->MipLODBias,
+          R.SamplerPtr->ComparisonOp, R.SamplerPtr->Kind,
+      };
+
+      auto SamplerOrErr = Dev.createSampler(R.SamplerPtr->Name, Desc);
+      if (!SamplerOrErr)
+        return SamplerOrErr.takeError();
+
+      ResourceSet RSet(std::move(*SamplerOrErr));
+      ResBundle.push_back(std::move(RSet));
     } else {
       return llvm::createStringError(std::errc::not_supported,
-                                     "Samplers are not yet implemented.");
+                                     "Unrecognized resource type.");
     }
 
     Resources.push_back(std::make_pair(&R, std::move(ResBundle)));
@@ -397,11 +427,20 @@ llvm::Error createRenderTarget(Device &Dev, Pipeline &P,
         "No render target bound for graphics pipeline.");
   const CPUBuffer &OutBuf = *P.Bindings.RTargetBufferPtr;
 
-  auto TexOrErr = offloadtest::createRenderTargetFromCPUBuffer(Dev, OutBuf);
+  auto TexOrErr = offloadtest::createRenderTargetFromCPUBuffer(
+      Dev, OutBuf, P.Bindings.SampleCount);
   if (!TexOrErr)
     return TexOrErr.takeError();
 
   IS.RenderTarget = std::move(*TexOrErr);
+
+  if (P.Bindings.SampleCount > 1) {
+    auto ResolveOrErr =
+        offloadtest::createRenderTargetFromCPUBuffer(Dev, OutBuf);
+    if (!ResolveOrErr)
+      return ResolveOrErr.takeError();
+    IS.ResolveTarget = std::move(*ResolveOrErr);
+  }
 
   // Create readback buffer sized for the pixel data with row pitch padded
   // up to D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, which is what D3D12 requires
@@ -411,7 +450,8 @@ llvm::Error createRenderTarget(Device &Dev, Pipeline &P,
   BufDesc.Location = MemoryLocation::GpuToCpu;
   BufDesc.Usage = BufferUsage::Storage;
   auto BufOrErr = Dev.createBuffer(
-      "RTReadback", BufDesc, IS.RenderTarget->calculateLinearSizeInBytes(Dev));
+      "RTReadback", BufDesc,
+      IS.readbackSourceTexture().calculateLinearSizeInBytes(Dev));
   if (!BufOrErr)
     return BufOrErr.takeError();
   IS.RTReadback = std::move(*BufOrErr);
@@ -423,7 +463,8 @@ llvm::Error createDepthStencil(Device &Dev, Pipeline &P,
                                SharedInvocationState &IS) {
   auto TexOrErr = offloadtest::createDefaultDepthStencilTarget(
       Dev, P.Bindings.RTargetBufferPtr->OutputProps.Width,
-      P.Bindings.RTargetBufferPtr->OutputProps.Height);
+      P.Bindings.RTargetBufferPtr->OutputProps.Height, P.Bindings.SampleCount,
+      static_cast<uint8_t>(P.Stencil ? P.Stencil->ClearValue : 0));
   if (!TexOrErr)
     return TexOrErr.takeError();
   IS.DepthStencil = std::move(*TexOrErr);

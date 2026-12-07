@@ -1,0 +1,307 @@
+#--- vertex.hlsl
+struct VSInput {
+  float3 Pos : POSITION;
+};
+
+struct VSOutput {
+  float4 Pos : SV_POSITION;
+};
+
+VSOutput mainVS(VSInput input) {
+  VSOutput output;
+  output.Pos = float4(input.Pos, 1.0f);
+  return output;
+}
+
+#--- pixel.hlsl
+[[vk::binding(0, 0)]] Texture2D<float4> Tex2D : register(t0);
+[[vk::binding(1, 0)]] SamplerState Samp : register(s0); // Mag=Nearest, Min=Linear
+[[vk::binding(3, 0)]] SamplerState Samp2 : register(s1); // Mag=Linear, Min=Nearest
+[[vk::binding(2, 0)]] RWBuffer<float4> Out : register(u0);
+[[vk::binding(4, 0)]] TextureCube<float4> TexCube : register(t1);
+[[vk::binding(5, 0)]] Texture1D<float4> Tex1D : register(t2);
+[[vk::binding(6, 0)]] Texture3D<float4> Tex3D : register(t3);
+
+float4 mainPS(float4 Pos : SV_POSITION) : SV_Target {
+  // Setup UVs to have a derivative of exactly 0.5.
+  // LOD_calculated = log2(max(abs(ddx), abs(ddy)) * TextureSize)
+  // TextureSize = 2.
+  // LOD_calculated = log2(0.5 * 2) = log2(1.0) = 0.0.
+  uint2 GTid = (uint2)Pos.xy;
+  float2 sample_uv = 0.5 + float2(GTid.xy) * 0.5;
+
+  // 1. Bias = -0.1 -> LOD = -0.1 -> Mag(Nearest) -> White
+  float4 r0 = Tex2D.SampleBias(Samp, sample_uv, -0.1);
+
+  // 2. Bias = 1.0 -> LOD = 1.0 -> Min -> mip 1 -> Magenta.
+  // Mip selection is nearest, so a smaller positive bias such as 0.1 would
+  // round back to mip 0.
+  float4 r1 = Tex2D.SampleBias(Samp, sample_uv, 1.0);
+
+  // 3. Bias = -0.1, Offset = (-1, -1) -> UV = (0.5, 0.5) -> Texel (1, 1). Offset (-1, -1) -> Texel (0, 0) -> Red
+  float4 r2 = Tex2D.SampleBias(Samp, sample_uv, -0.1, int2(-1, -1));
+
+  // 4. Bias = -0.1, Clamp = 1.0. The clamp is a *minimum* LOD, so it raises
+  // the magnifying -0.1 up to 1.0 -> mip 1 -> Magenta.
+  float4 r3 = Tex2D.SampleBias(Samp, sample_uv, -0.1, int2(0, 0), 1.0);
+
+  // 5. Bias = -0.1 -> LOD = -0.1 -> Mag(Linear) -> Grey (mip 0)
+  float4 r4 = Tex2D.SampleBias(Samp2, sample_uv, -0.1);
+
+  // 6. Sample at (0.25, 0.25) -> Red.
+  float4 r5 = Tex2D.SampleBias(Samp, float2(0.25, 0.25), -0.1);
+
+  // TextureCube::SampleBias takes a float3 direction. The bias shifts the
+  // derivative-computed LOD exactly as for 2D, but within the sampled face's
+  // own mip chain. Face +X is Red at mip 0 and Yellow at mip 1.
+  // There is no offset overload for a cube; the clamp overload does exist.
+  float3 CubeDir = float3(1, 0, 0) + float3(float2(GTid.xy) * 0.5, 0);
+
+  // Large positive bias drives the LOD to the coarsest mip -> Yellow.
+  float4 r6 = TexCube.SampleBias(Samp, CubeDir, 4.0);
+
+  // Negative bias keeps it at mip 0 -> Red.
+  float4 r7 = TexCube.SampleBias(Samp, CubeDir, -4.0);
+
+  // The Clamp argument is a *minimum* LOD, as the 2D case above shows: a
+  // negative bias that would select mip 0 is raised back to mip 1 by a clamp
+  // of 1.0 -> Yellow. Contrast with r7, which is the same bias unclamped.
+  float4 r8 = TexCube.SampleBias(Samp, CubeDir, -4.0, 1.0);
+
+  // A second face, to show each face has its own mip chain: -Z is Blue at mip
+  // 0 and Green at mip 1, so a coarse LOD here must give Green rather than
+  // +X's Yellow.
+  float3 CubeDirNegZ = float3(float2(GTid.xy) * 0.5, -1);
+  float4 r9 = TexCube.SampleBias(Samp, CubeDirNegZ, 4.0);
+
+  // Texture1D::SampleBias
+  // Use 0.375 to avoid the nearest-filter tie at 0.5.
+  float sample_u = 0.375 + float(GTid.x) * 0.5;
+  float4 r10 = Tex1D.SampleBias(Samp, sample_u, -0.1);
+  float4 r11 = Tex1D.SampleBias(Samp, sample_u, 1.0);
+  float4 r12 = Tex1D.SampleBias(Samp, sample_u, -0.1, 1);
+  float4 r13 = Tex1D.SampleBias(Samp, sample_u, -0.1, 0, 1.0);
+  float4 r14 = Tex1D.SampleBias(Samp2, sample_u, -0.1);
+  float4 r15 = Tex1D.SampleBias(Samp, 0.75, -0.1);
+
+  // Texture3D::SampleBias. Vary only z so the depth gradient drives the LOD.
+  // Use 0.375 to avoid the nearest-filter tie at 0.5.
+  float3 sample_uvw = float3(0.25, 0.25, 0.375 + float(GTid.x) * 0.5);
+  float4 r16 = Tex3D.SampleBias(Samp, sample_uvw, -0.1);
+  float4 r17 = Tex3D.SampleBias(Samp, sample_uvw, 1.0);
+  float4 r18 = Tex3D.SampleBias(Samp, sample_uvw, -0.1, int3(1, 1, 1));
+  float4 r19 = Tex3D.SampleBias(Samp, sample_uvw, -0.1, int3(0, 0, 0), 1.0);
+  float4 r20 = Tex3D.SampleBias(Samp2, sample_uvw, -0.1);
+  float4 r21 = Tex3D.SampleBias(Samp, float3(0.25, 0.25, 0.75), -0.1);
+
+  if (all(GTid.xy == 0)) {
+    Out[0] = r0;
+    Out[1] = r1;
+    Out[2] = r2;
+    Out[3] = r3;
+    Out[4] = r4;
+    Out[5] = r5;
+    Out[6] = r6;
+    Out[7] = r7;
+    Out[8] = r8;
+    Out[9] = r9;
+    Out[10] = r10;
+    Out[11] = r11;
+    Out[12] = r12;
+    Out[13] = r13;
+    Out[14] = r14;
+    Out[15] = r15;
+    Out[16] = r16;
+    Out[17] = r17;
+    Out[18] = r18;
+    Out[19] = r19;
+    Out[20] = r20;
+    Out[21] = r21;
+  }
+  return float4(0,0,0,0);
+}
+
+//--- pipeline.yaml
+---
+Shaders:
+  - Stage: Vertex
+    Entry: mainVS
+  - Stage: Pixel
+    Entry: mainPS
+
+Buffers:
+  - Name: Tex2D
+    Format: Float32
+    Channels: 4
+    OutputProps: { Width: 2, Height: 2, Depth: 1, MipLevels: 2 }
+    Data: [ 1.0, 0.0, 0.0, 1.0,  # Red   (0,0)
+            0.0, 1.0, 0.0, 1.0,  # Green (1,0)
+            0.0, 0.0, 1.0, 1.0,  # Blue  (0,1)
+            1.0, 1.0, 1.0, 1.0,  # White (1,1)
+            1.0, 0.0, 1.0, 1.0 ] # Mip 1 (Magenta)
+
+
+  # Six 2x2 faces with 2 mips, slice-major, in the order +X, -X, +Y, -Y, +Z, -Z.
+  - Name: TexCube
+    Format: Float32
+    Channels: 4
+    OutputProps: { Width: 2, Height: 2, Depth: 1, MipLevels: 2, ArraySlices: 6 }
+    Data: [ # --- Face 0 (+X): mip 0 Red, mip 1 Yellow ---
+            1.0, 0.0, 0.0, 1.0,  1.0, 0.0, 0.0, 1.0,
+            1.0, 0.0, 0.0, 1.0,  1.0, 0.0, 0.0, 1.0,
+            1.0, 1.0, 0.0, 1.0,
+            # --- Face 1 (-X): uniform ---
+            0.5, 0.5, 0.5, 1.0,  0.5, 0.5, 0.5, 1.0,
+            0.5, 0.5, 0.5, 1.0,  0.5, 0.5, 0.5, 1.0,
+            0.5, 0.5, 0.5, 1.0,
+            # --- Face 2 (+Y): uniform ---
+            0.5, 0.5, 0.5, 1.0,  0.5, 0.5, 0.5, 1.0,
+            0.5, 0.5, 0.5, 1.0,  0.5, 0.5, 0.5, 1.0,
+            0.5, 0.5, 0.5, 1.0,
+            # --- Face 3 (-Y): uniform ---
+            0.5, 0.5, 0.5, 1.0,  0.5, 0.5, 0.5, 1.0,
+            0.5, 0.5, 0.5, 1.0,  0.5, 0.5, 0.5, 1.0,
+            0.5, 0.5, 0.5, 1.0,
+            # --- Face 4 (+Z): uniform ---
+            0.5, 0.5, 0.5, 1.0,  0.5, 0.5, 0.5, 1.0,
+            0.5, 0.5, 0.5, 1.0,  0.5, 0.5, 0.5, 1.0,
+            0.5, 0.5, 0.5, 1.0,
+            # --- Face 5 (-Z): mip 0 Blue, mip 1 Green ---
+            0.0, 0.0, 1.0, 1.0,  0.0, 0.0, 1.0, 1.0,
+            0.0, 0.0, 1.0, 1.0,  0.0, 0.0, 1.0, 1.0,
+            0.0, 1.0, 0.0, 1.0 ]
+
+  - Name: Tex1D
+    Format: Float32
+    Channels: 4
+    OutputProps: { Width: 2, Height: 1, Depth: 1, MipLevels: 2 }
+    Data: [ 1.0, 0.0, 0.0, 1.0,  # Red   (0)
+            0.0, 1.0, 0.0, 1.0,  # Green (1)
+            1.0, 0.0, 1.0, 1.0 ] # Mip 1 (Magenta)
+
+  - Name: Tex3D
+    Format: Float32
+    Channels: 4
+    OutputProps: { Width: 2, Height: 2, Depth: 2, MipLevels: 2 }
+    Data: [ 1.0, 0.0, 0.0, 1.0,  # Red     (0,0,0)
+            0.0, 1.0, 0.0, 1.0,  # Green   (1,0,0)
+            0.0, 0.0, 1.0, 1.0,  # Blue    (0,1,0)
+            1.0, 1.0, 1.0, 1.0,  # White   (1,1,0)
+            0.0, 1.0, 1.0, 1.0,  # Cyan    (0,0,1)
+            1.0, 0.0, 1.0, 1.0,  # Magenta (1,0,1)
+            1.0, 1.0, 0.0, 1.0,  # Yellow  (0,1,1)
+            0.0, 0.0, 0.0, 1.0,  # Black   (1,1,1)
+            1.0, 0.0, 1.0, 1.0 ] # Mip 1   (Magenta)
+
+  - Name: Out
+    Format: Float32
+    Channels: 4
+    FillSize: 352 # 22 * sizeof(float4)
+
+  - Name: Expected
+    Format: Float32
+    Channels: 4
+    Data: [ 1.0, 1.0, 1.0, 1.0,    # Bias -0.1 -> Mag(Nearest) -> White
+            1.0, 0.0, 1.0, 1.0,    # Bias 1.0 -> mip 1 -> Magenta
+            1.0, 0.0, 0.0, 1.0,    # Offset (-1, -1) -> Red
+            1.0, 0.0, 1.0, 1.0,    # Clamp 1.0 (a minimum LOD) -> mip 1 -> Magenta
+            0.5, 0.5, 0.5, 1.0,    # Bias -0.1 -> Mag(Linear) -> Grey (mip 0)
+            1.0, 0.0, 0.0, 1.0,    # Sample at (0.25, 0.25) -> Red
+            1.0, 1.0, 0.0, 1.0,    # Cube +X, bias +4 -> mip 1 Yellow
+            1.0, 0.0, 0.0, 1.0,    # Cube +X, bias -4 -> mip 0 Red
+            1.0, 1.0, 0.0, 1.0,    # Cube +X, bias -4 min-LOD-clamped to 1 -> Yellow
+            0.0, 1.0, 0.0, 1.0,    # Cube -Z, bias +4 -> that face's mip 1 Green
+            1.0, 0.0, 0.0, 1.0,    # 1D Bias -0.1 -> Mag(Nearest) -> Red
+            1.0, 0.0, 1.0, 1.0,    # 1D Bias 1.0 -> mip 1 -> Magenta
+            0.0, 1.0, 0.0, 1.0,    # 1D Offset (1) -> Green
+            1.0, 0.0, 1.0, 1.0,    # 1D Clamp 1.0 (a minimum LOD) -> mip 1 -> Magenta
+            0.75, 0.25, 0.0, 1.0,  # 1D Bias -0.1 -> Mag(Linear) -> Red/Green blend (mip 0)
+            0.0, 1.0, 0.0, 1.0,    # 1D Sample at (0.75) -> Green
+            1.0, 0.0, 0.0, 1.0,    # 3D Bias -0.1 -> Mag(Nearest) -> Red
+            1.0, 0.0, 1.0, 1.0,    # 3D Bias 1.0 -> mip 1 -> Magenta
+            0.0, 0.0, 0.0, 1.0,    # 3D Offset (1, 1, 1) -> Black
+            1.0, 0.0, 1.0, 1.0,    # 3D Clamp 1.0 (a minimum LOD) -> mip 1 -> Magenta
+            0.75, 0.25, 0.25, 1.0, # 3D Bias -0.1 -> Mag(Linear) -> Red/Cyan blend (mip 0)
+            0.0, 1.0, 1.0, 1.0 ]   # 3D Sample at (0.25, 0.25, 0.75) -> Cyan
+
+  - Name: RT
+    Format: Float32
+    Channels: 4
+    FillSize: 64
+    OutputProps: { Width: 2, Height: 2, Depth: 1 }
+
+  - Name: VB
+    Format: Float32
+    Channels: 3
+    Data: [-1.0, -1.0, 0.0,
+            3.0, -1.0, 0.0,
+           -1.0,  3.0, 0.0]
+
+Bindings:
+  VertexBuffer: VB
+  VertexAttributes:
+    - Format: Float32
+      Channels: 3
+      Offset: 0
+      Name: POSITION
+  RenderTarget: RT
+
+Samplers:
+  - Name: Samp
+    MinFilter: Linear
+    MagFilter: Nearest
+    Address: Clamp
+  - Name: Samp2
+    MinFilter: Nearest
+    MagFilter: Linear
+    Address: Clamp
+
+DescriptorSets:
+  - Resources:
+    - Name: Tex2D
+      Kind: Texture2D
+      DirectXBinding: { Register: 0, Space: 0 }
+      VulkanBinding: { Binding: 0 }
+    - Name: Samp
+      Kind: Sampler
+      DirectXBinding: { Register: 0, Space: 0 }
+      VulkanBinding: { Binding: 1 }
+    - Name: Out
+      Kind: RWBuffer
+      DirectXBinding: { Register: 0, Space: 0 }
+      VulkanBinding: { Binding: 2 }
+    - Name: Samp2
+      Kind: Sampler
+      DirectXBinding: { Register: 1, Space: 0 }
+      VulkanBinding: { Binding: 3 }
+    - Name: TexCube
+      Kind: TextureCube
+      DirectXBinding: { Register: 1, Space: 0 }
+      VulkanBinding: { Binding: 4 }
+    - Name: Tex1D
+      Kind: Texture1D
+      DirectXBinding: { Register: 2, Space: 0 }
+      VulkanBinding: { Binding: 5 }
+    - Name: Tex3D
+      Kind: Texture3D
+      DirectXBinding: { Register: 3, Space: 0 }
+      VulkanBinding: { Binding: 6 }
+
+Results:
+  - Result: SampleBiasTest
+    Rule: BufferFloatULP
+    Actual: Out
+    Expected: Expected
+    ULPT: 1
+...
+#--- end
+
+# REQUIRES: LodClamp
+
+# Unimplemented: https://github.com/llvm/offload-test-suite/issues/1226
+# XFAIL: Metal
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -T vs_6_0 -E mainVS -Fo %t-vs.o %t/vertex.hlsl
+# RUN: %dxc_target -T ps_6_0 -E mainPS -Fo %t-ps.o %t/pixel.hlsl
+# RUN: %offloader %t/pipeline.yaml %t-vs.o %t-ps.o

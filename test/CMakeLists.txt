@@ -67,7 +67,7 @@ list(APPEND OFFLOADTEST_DEPS
   obj2yaml
   not)
 
-if (OFFLOADTEST_TEST_CLANG)
+if (OFFLOADTEST_TEST_CLANG AND NOT OFFLOADTEST_BUILT_STANDALONE)
   list(APPEND OFFLOADTEST_DEPS clang)
 endif()
 
@@ -272,6 +272,10 @@ install(FILES ${OFFLOADTEST_SOURCE_DIR}/test/lit.site.cfg.py.in
 # Install the standalone configure script.
 install(PROGRAMS ${OFFLOADTEST_SOURCE_DIR}/utils/configure-test-suite.py
   DESTINATION ${OFFLOADTEST_INSTALL_TESTDIR}
+  COMPONENT offload-test-suite)
+
+install(PROGRAMS ${OFFLOADTEST_SOURCE_DIR}/utils/generate_test_groups.py
+  DESTINATION ${OFFLOADTEST_INSTALL_TESTDIR}/utils
   COMPONENT offload-test-suite)
 
 # Install requirements.txt so the standalone test runner can pip install

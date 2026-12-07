@@ -16,6 +16,8 @@
 #include "API/AccelerationStructure.h"
 #include "API/Enums.h"
 #include "API/Resources.h"
+#include "API/Sampler.h"
+#include "API/Viewport.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Error.h"
@@ -120,14 +122,24 @@ static inline DescriptorKind getDescriptorKind(ResourceKind RK) {
   case ResourceKind::Buffer:
   case ResourceKind::StructuredBuffer:
   case ResourceKind::ByteAddressBuffer:
+  case ResourceKind::Texture1D:
+  case ResourceKind::Texture1DArray:
   case ResourceKind::Texture2D:
+  case ResourceKind::Texture2DArray:
+  case ResourceKind::Texture3D:
+  case ResourceKind::TextureCube:
+  case ResourceKind::TextureCubeArray:
   case ResourceKind::AccelerationStructure:
     return DescriptorKind::SRV;
 
   case ResourceKind::RWStructuredBuffer:
   case ResourceKind::RWBuffer:
   case ResourceKind::RWByteAddressBuffer:
+  case ResourceKind::RWTexture1D:
+  case ResourceKind::RWTexture1DArray:
   case ResourceKind::RWTexture2D:
+  case ResourceKind::RWTexture2DArray:
+  case ResourceKind::RWTexture3D:
     return DescriptorKind::UAV;
 
   case ResourceKind::ConstantBuffer:
@@ -141,24 +153,7 @@ static inline DescriptorKind getDescriptorKind(ResourceKind RK) {
   llvm_unreachable("All cases handled");
 }
 
-enum class FilterMode { Nearest, Linear };
-
-enum class AddressMode { Clamp, Repeat, Mirror, Border, MirrorOnce };
-
-enum class CompareFunction {
-  Never,
-  Less,
-  Equal,
-  LessEqual,
-  Greater,
-  NotEqual,
-  GreaterEqual,
-  Always
-};
-
-enum class SamplerKind { Sampler, SamplerComparison };
-
-struct Sampler {
+struct YAMLSampler {
   std::string Name;
   FilterMode MinFilter = FilterMode::Linear;
   FilterMode MagFilter = FilterMode::Linear;
@@ -185,6 +180,7 @@ struct OutputProperties {
   int Width;
   int Depth;
   int MipLevels = 1;
+  int ArraySlices = 1;
 };
 
 static inline uint32_t getFormatSize(DataFormat Format) {
@@ -261,6 +257,7 @@ struct Result {
   DenormMode DM = DenormMode::Any;
   unsigned ULPT; // ULP Tolerance
   double Epsilon;
+  double ZeroTolerance = 0.0; // Absolute tolerance for near-zero comparisons
 };
 
 struct TLASDesc;
@@ -268,10 +265,11 @@ struct TLASDesc;
 struct Resource {
   ResourceKind Kind;
   std::string Name;
-  DirectXBinding DXBinding;
+  std::optional<DirectXBinding> DXBinding;
   std::optional<VulkanBinding> VKBinding;
+  std::optional<uint32_t> HeapIndex;
   CPUBuffer *BufferPtr = nullptr;
-  Sampler *SamplerPtr = nullptr;
+  YAMLSampler *SamplerPtr = nullptr;
   bool HasCounter = false;
   std::optional<uint32_t> TilesMapped;
   bool IsReserved = false;
@@ -285,8 +283,18 @@ struct Resource {
     switch (Kind) {
     case ResourceKind::Buffer:
     case ResourceKind::RWBuffer:
+    case ResourceKind::Texture1D:
+    case ResourceKind::RWTexture1D:
+    case ResourceKind::Texture1DArray:
+    case ResourceKind::RWTexture1DArray:
     case ResourceKind::Texture2D:
     case ResourceKind::RWTexture2D:
+    case ResourceKind::Texture2DArray:
+    case ResourceKind::RWTexture2DArray:
+    case ResourceKind::Texture3D:
+    case ResourceKind::RWTexture3D:
+    case ResourceKind::TextureCube:
+    case ResourceKind::TextureCubeArray:
     case ResourceKind::Sampler:
     case ResourceKind::SampledTexture2D:
     case ResourceKind::AccelerationStructure:
@@ -312,8 +320,18 @@ struct Resource {
     case ResourceKind::ByteAddressBuffer:
     case ResourceKind::RWByteAddressBuffer:
     case ResourceKind::ConstantBuffer:
+    case ResourceKind::Texture1D:
+    case ResourceKind::RWTexture1D:
+    case ResourceKind::Texture1DArray:
+    case ResourceKind::RWTexture1DArray:
     case ResourceKind::Texture2D:
     case ResourceKind::RWTexture2D:
+    case ResourceKind::Texture2DArray:
+    case ResourceKind::RWTexture2DArray:
+    case ResourceKind::Texture3D:
+    case ResourceKind::RWTexture3D:
+    case ResourceKind::TextureCube:
+    case ResourceKind::TextureCubeArray:
     case ResourceKind::SampledTexture2D:
     case ResourceKind::AccelerationStructure:
       return false;
@@ -332,8 +350,18 @@ struct Resource {
     case ResourceKind::ConstantBuffer:
       return true;
     case ResourceKind::Sampler:
+    case ResourceKind::Texture1D:
+    case ResourceKind::RWTexture1D:
+    case ResourceKind::Texture1DArray:
+    case ResourceKind::RWTexture1DArray:
     case ResourceKind::Texture2D:
     case ResourceKind::RWTexture2D:
+    case ResourceKind::Texture2DArray:
+    case ResourceKind::RWTexture2DArray:
+    case ResourceKind::Texture3D:
+    case ResourceKind::RWTexture3D:
+    case ResourceKind::TextureCube:
+    case ResourceKind::TextureCubeArray:
     case ResourceKind::SampledTexture2D:
     case ResourceKind::AccelerationStructure:
       return false;
@@ -343,6 +371,20 @@ struct Resource {
 
   bool isTexture() const {
     switch (Kind) {
+    case ResourceKind::Texture1D:
+    case ResourceKind::RWTexture1D:
+    case ResourceKind::Texture1DArray:
+    case ResourceKind::RWTexture1DArray:
+    case ResourceKind::Texture2D:
+    case ResourceKind::RWTexture2D:
+    case ResourceKind::Texture2DArray:
+    case ResourceKind::RWTexture2DArray:
+    case ResourceKind::Texture3D:
+    case ResourceKind::RWTexture3D:
+    case ResourceKind::TextureCube:
+    case ResourceKind::TextureCubeArray:
+    case ResourceKind::SampledTexture2D:
+      return true;
     case ResourceKind::Buffer:
     case ResourceKind::RWBuffer:
     case ResourceKind::StructuredBuffer:
@@ -353,12 +395,90 @@ struct Resource {
     case ResourceKind::Sampler:
     case ResourceKind::AccelerationStructure:
       return false;
-    case ResourceKind::Texture2D:
-    case ResourceKind::RWTexture2D:
-    case ResourceKind::SampledTexture2D:
-      return true;
     }
     llvm_unreachable("All cases handled");
+  }
+
+  bool isTextureArray() const {
+    switch (Kind) {
+    case ResourceKind::Texture1DArray:
+    case ResourceKind::RWTexture1DArray:
+    case ResourceKind::Texture2DArray:
+    case ResourceKind::RWTexture2DArray:
+    case ResourceKind::TextureCubeArray:
+      return true;
+    case ResourceKind::Buffer:
+    case ResourceKind::RWBuffer:
+    case ResourceKind::StructuredBuffer:
+    case ResourceKind::RWStructuredBuffer:
+    case ResourceKind::ByteAddressBuffer:
+    case ResourceKind::RWByteAddressBuffer:
+    case ResourceKind::ConstantBuffer:
+    case ResourceKind::Texture1D:
+    case ResourceKind::RWTexture1D:
+    case ResourceKind::Texture2D:
+    case ResourceKind::RWTexture2D:
+    case ResourceKind::Texture3D:
+    case ResourceKind::RWTexture3D:
+    case ResourceKind::TextureCube:
+    case ResourceKind::Sampler:
+    case ResourceKind::SampledTexture2D:
+    case ResourceKind::AccelerationStructure:
+      return false;
+    }
+    llvm_unreachable("All cases handled");
+  }
+
+  bool isTextureCube() const {
+    switch (Kind) {
+    case ResourceKind::TextureCube:
+    case ResourceKind::TextureCubeArray:
+      return true;
+    default:
+      return false;
+    }
+  }
+
+  ResourceDimension getTextureDimension() const {
+    assert(isTexture() && "Only textures have a dimension");
+    switch (Kind) {
+    case ResourceKind::Texture1D:
+    case ResourceKind::RWTexture1D:
+    case ResourceKind::Texture1DArray:
+    case ResourceKind::RWTexture1DArray:
+      return ResourceDimension::Dim1D;
+    case ResourceKind::Texture2D:
+    case ResourceKind::RWTexture2D:
+    case ResourceKind::Texture2DArray:
+    case ResourceKind::RWTexture2DArray:
+    case ResourceKind::SampledTexture2D:
+      return ResourceDimension::Dim2D;
+    case ResourceKind::Texture3D:
+    case ResourceKind::RWTexture3D:
+      return ResourceDimension::Dim3D;
+    case ResourceKind::TextureCube:
+    case ResourceKind::TextureCubeArray:
+      return ResourceDimension::Cube;
+    case ResourceKind::Buffer:
+    case ResourceKind::RWBuffer:
+    case ResourceKind::StructuredBuffer:
+    case ResourceKind::RWStructuredBuffer:
+    case ResourceKind::ByteAddressBuffer:
+    case ResourceKind::RWByteAddressBuffer:
+    case ResourceKind::ConstantBuffer:
+    case ResourceKind::Sampler:
+    case ResourceKind::AccelerationStructure:
+      llvm_unreachable("Not a texture kind");
+    }
+    llvm_unreachable("All cases handled");
+  }
+
+  // The number of image layers backing this texture. Validation constrains
+  // this per kind: 1 for non-array textures, 6 for a cube, and a multiple of
+  // 6 for a cube array.
+  uint32_t getTextureArraySlices() const {
+    assert(isTexture() && "Only textures have array slices");
+    return static_cast<uint32_t>(BufferPtr->OutputProps.ArraySlices);
   }
 
   bool isByteAddressBuffer() const {
@@ -398,11 +518,7 @@ struct Resource {
     return isByteAddressBuffer() ? 4 : BufferPtr->getElementSize();
   }
 
-  uint32_t getArraySize() const {
-    if (isSampler() || isAccelerationStructure())
-      return 1;
-    return BufferPtr->ArraySize;
-  }
+  uint32_t getArraySize() const;
 
   uint32_t size() const {
     assert(!isSampler() && !isAccelerationStructure() &&
@@ -415,7 +531,13 @@ struct Resource {
     case ResourceKind::Buffer:
     case ResourceKind::StructuredBuffer:
     case ResourceKind::ByteAddressBuffer:
+    case ResourceKind::Texture1D:
+    case ResourceKind::Texture1DArray:
     case ResourceKind::Texture2D:
+    case ResourceKind::Texture2DArray:
+    case ResourceKind::Texture3D:
+    case ResourceKind::TextureCube:
+    case ResourceKind::TextureCubeArray:
     case ResourceKind::ConstantBuffer:
     case ResourceKind::Sampler:
     case ResourceKind::SampledTexture2D:
@@ -424,7 +546,11 @@ struct Resource {
     case ResourceKind::RWBuffer:
     case ResourceKind::RWStructuredBuffer:
     case ResourceKind::RWByteAddressBuffer:
+    case ResourceKind::RWTexture1D:
+    case ResourceKind::RWTexture1DArray:
     case ResourceKind::RWTexture2D:
+    case ResourceKind::RWTexture2DArray:
+    case ResourceKind::RWTexture3D:
       return true;
     }
     llvm_unreachable("All cases handled");
@@ -473,6 +599,12 @@ struct VertexAttribute {
   uint32_t size() const { return getFormatSize(Format) * Channels; }
 };
 
+struct StencilState {
+  bool Enabled = false;
+  uint32_t ClearValue = 0;
+  CompareFunction ComparisonOp = CompareFunction::Equal;
+};
+
 struct IOBindings {
   std::string VertexBuffer;
   CPUBuffer *VertexBufferPtr = nullptr;
@@ -482,11 +614,24 @@ struct IOBindings {
   CPUBuffer *RTargetBufferPtr = nullptr;
   PrimitiveTopology Topology = PrimitiveTopology::TriangleList;
 
+  uint32_t SampleCount = 1;
+
   // Set if Topology == PatchList. Validated in
   // Pipeline.cpp::validatePipelineKind. Valid range is 1..32 (matches both
   // D3D12's per-CP-patchlist topologies and Vulkan's
   // VkPipelineTessellationStateCreateInfo::patchControlPoints).
   std::optional<uint32_t> PatchControlPoints;
+
+  // Leave both empty to use one full-target viewport and scissor.
+  llvm::SmallVector<Viewport> Viewports;
+  llvm::SmallVector<ScissorRect> Scissors;
+
+  uint32_t getViewportCount() const {
+    return Viewports.empty() ? 1 : static_cast<uint32_t>(Viewports.size());
+  }
+
+  llvm::SmallVector<Viewport> getViewports() const;
+  llvm::SmallVector<ScissorRect> getScissors() const;
 
   uint32_t getVertexStride() const {
     uint32_t Stride = 0;
@@ -582,7 +727,11 @@ struct InstanceDesc {
 
 struct TLASDesc {
   std::string Name;
-  llvm::SmallVector<InstanceDesc> Instances;
+  uint32_t ArraySize = 1;
+  // Outer vector has ArraySize entries (one per descriptor-array element);
+  // inner vector lists the instances for that element. Mirrors
+  // CPUBuffer::Data's ArraySize-driven layout.
+  llvm::SmallVector<llvm::SmallVector<InstanceDesc>, 1> Instances;
 };
 
 struct AccelerationStructureDescs {
@@ -624,15 +773,25 @@ struct ShaderBindingTableDesc {
   llvm::SmallVector<SBTEntry> Callable;
 };
 
+inline uint32_t Resource::getArraySize() const {
+  if (isSampler())
+    return 1;
+  if (isAccelerationStructure())
+    return TLASPtr->ArraySize;
+  return BufferPtr->ArraySize;
+}
+
 struct Pipeline {
   ShaderPipelineKind Kind;
   llvm::SmallVector<Shader> Shaders;
   RuntimeSettings Settings;
+  FragmentShadingRate ShadingRate = FragmentShadingRate::Rate1x1;
+  std::optional<StencilState> Stencil;
 
   IOBindings Bindings;
   llvm::SmallVector<PushConstantBlock> PushConstants;
   llvm::SmallVector<CPUBuffer> Buffers;
-  llvm::SmallVector<Sampler> Samplers;
+  llvm::SmallVector<YAMLSampler> Samplers;
   llvm::SmallVector<Result> Results;
   llvm::SmallVector<DescriptorSet> Sets;
   DispatchParametersSet DispatchParameters;
@@ -673,7 +832,7 @@ struct Pipeline {
     return nullptr;
   }
 
-  Sampler *getSampler(llvm::StringRef Name) {
+  YAMLSampler *getSampler(llvm::StringRef Name) {
     for (auto &S : Samplers)
       if (Name == S.Name)
         return &S;
@@ -714,11 +873,13 @@ struct Pipeline {
 LLVM_YAML_IS_SEQUENCE_VECTOR(offloadtest::DescriptorSet)
 LLVM_YAML_IS_SEQUENCE_VECTOR(offloadtest::Resource)
 LLVM_YAML_IS_SEQUENCE_VECTOR(offloadtest::CPUBuffer)
-LLVM_YAML_IS_SEQUENCE_VECTOR(offloadtest::Sampler)
+LLVM_YAML_IS_SEQUENCE_VECTOR(offloadtest::YAMLSampler)
 LLVM_YAML_IS_SEQUENCE_VECTOR(offloadtest::Shader)
 LLVM_YAML_IS_SEQUENCE_VECTOR(offloadtest::dx::RootParameter)
 LLVM_YAML_IS_SEQUENCE_VECTOR(offloadtest::Result)
 LLVM_YAML_IS_SEQUENCE_VECTOR(offloadtest::VertexAttribute)
+LLVM_YAML_IS_SEQUENCE_VECTOR(offloadtest::Viewport)
+LLVM_YAML_IS_SEQUENCE_VECTOR(offloadtest::ScissorRect)
 LLVM_YAML_IS_SEQUENCE_VECTOR(offloadtest::SpecializationConstant)
 LLVM_YAML_IS_SEQUENCE_VECTOR(offloadtest::PushConstantBlock)
 LLVM_YAML_IS_SEQUENCE_VECTOR(offloadtest::PushConstantValue)
@@ -746,8 +907,8 @@ template <> struct MappingTraits<offloadtest::CPUBuffer> {
   static void mapping(IO &I, offloadtest::CPUBuffer &R);
 };
 
-template <> struct MappingTraits<offloadtest::Sampler> {
-  static void mapping(IO &I, offloadtest::Sampler &S);
+template <> struct MappingTraits<offloadtest::YAMLSampler> {
+  static void mapping(IO &I, offloadtest::YAMLSampler &S);
 };
 
 template <> struct MappingTraits<offloadtest::Result> {
@@ -768,6 +929,18 @@ template <> struct MappingTraits<offloadtest::VulkanBinding> {
 
 template <> struct MappingTraits<offloadtest::IOBindings> {
   static void mapping(IO &I, offloadtest::IOBindings &B);
+};
+
+template <> struct MappingTraits<offloadtest::StencilState> {
+  static void mapping(IO &I, offloadtest::StencilState &S);
+};
+
+template <> struct MappingTraits<offloadtest::Viewport> {
+  static void mapping(IO &I, offloadtest::Viewport &V);
+};
+
+template <> struct MappingTraits<offloadtest::ScissorRect> {
+  static void mapping(IO &I, offloadtest::ScissorRect &S);
 };
 
 template <> struct MappingTraits<offloadtest::PushConstantValue> {
@@ -960,6 +1133,10 @@ template <> struct ScalarEnumerationTraits<offloadtest::ResourceKind> {
     ENUM_CASE(Buffer);
     ENUM_CASE(StructuredBuffer);
     ENUM_CASE(ByteAddressBuffer);
+    ENUM_CASE(Texture1D);
+    ENUM_CASE(RWTexture1D);
+    ENUM_CASE(Texture1DArray);
+    ENUM_CASE(RWTexture1DArray);
     ENUM_CASE(Texture2D);
     ENUM_CASE(RWBuffer);
     ENUM_CASE(RWStructuredBuffer);
@@ -969,6 +1146,12 @@ template <> struct ScalarEnumerationTraits<offloadtest::ResourceKind> {
     ENUM_CASE(Sampler);
     ENUM_CASE(SampledTexture2D);
     ENUM_CASE(AccelerationStructure);
+    ENUM_CASE(Texture2DArray);
+    ENUM_CASE(RWTexture2DArray);
+    ENUM_CASE(Texture3D);
+    ENUM_CASE(RWTexture3D);
+    ENUM_CASE(TextureCube);
+    ENUM_CASE(TextureCubeArray);
 #undef ENUM_CASE
   }
 };
@@ -992,6 +1175,8 @@ template <> struct ScalarEnumerationTraits<offloadtest::Format> {
     ENUM_CASE(RGBA32Sint);
     ENUM_CASE(RGBA32Uint);
     ENUM_CASE(RGBA32Float);
+    ENUM_CASE(R64Float);
+    ENUM_CASE(RG64Float);
     ENUM_CASE(D32Float);
     ENUM_CASE(D32FloatS8Uint);
 #undef ENUM_CASE
@@ -1045,6 +1230,18 @@ template <> struct ScalarEnumerationTraits<offloadtest::PrimitiveTopology> {
     ENUM_CASE(PatchList);
     ENUM_CASE(LineList);
 #undef ENUM_CASE
+  }
+};
+
+template <> struct ScalarEnumerationTraits<offloadtest::FragmentShadingRate> {
+  static void enumeration(IO &I, offloadtest::FragmentShadingRate &V) {
+    I.enumCase(V, "1x1", offloadtest::FragmentShadingRate::Rate1x1);
+    I.enumCase(V, "1x2", offloadtest::FragmentShadingRate::Rate1x2);
+    I.enumCase(V, "2x1", offloadtest::FragmentShadingRate::Rate2x1);
+    I.enumCase(V, "2x2", offloadtest::FragmentShadingRate::Rate2x2);
+    I.enumCase(V, "2x4", offloadtest::FragmentShadingRate::Rate2x4);
+    I.enumCase(V, "4x2", offloadtest::FragmentShadingRate::Rate4x2);
+    I.enumCase(V, "4x4", offloadtest::FragmentShadingRate::Rate4x4);
   }
 };
 

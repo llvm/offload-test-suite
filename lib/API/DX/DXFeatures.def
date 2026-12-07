@@ -12,6 +12,7 @@ SHADER_MODEL_ENUM(SM_6_5, 6.5, 0x65)
 SHADER_MODEL_ENUM(SM_6_6, 6.6, 0x66)
 SHADER_MODEL_ENUM(SM_6_7, 6.7, 0x67)
 SHADER_MODEL_ENUM(SM_6_8, 6.8, 0x68)
+SHADER_MODEL_ENUM(SM_6_9, 6.9, 0x69)
 #undef SHADER_MODEL_ENUM
 #endif
 
@@ -36,11 +37,19 @@ RAYTRACING_TIER_ENUM(RT_1_2, 1.2, 12)
 #undef RAYTRACING_TIER_ENUM
 #endif
 
+#ifdef VARIABLE_SHADING_RATE_TIER_ENUM
+VARIABLE_SHADING_RATE_TIER_ENUM(VRS_NotSupported, NotSupported, 0)
+VARIABLE_SHADING_RATE_TIER_ENUM(VRS_Tier1, Tier1, 1)
+VARIABLE_SHADING_RATE_TIER_ENUM(VRS_Tier2, Tier2, 2)
+#undef VARIABLE_SHADING_RATE_TIER_ENUM
+#endif
+
 #ifdef D3D_FEATURE_ENUM
 D3D_FEATURE_ENUM(directx::ShaderModel, HighestShaderModel)
 D3D_FEATURE_ENUM(directx::RootSignature, HighestRootSignatureVersion)
 D3D_FEATURE_ENUM(directx::MeshShaderTier, MeshShaderTier)
 D3D_FEATURE_ENUM(directx::RaytracingTier, RaytracingTier)
+D3D_FEATURE_ENUM(directx::VariableShadingRateTier, VariableShadingRateTier)
 #undef D3D_FEATURE_ENUM
 #endif
 
@@ -51,10 +60,16 @@ D3D_FEATURE_BOOL(AtomicInt64OnGroupSharedSupported)
 D3D_FEATURE_BOOL(AtomicInt64OnTypedResourceSupported)
 D3D_FEATURE_BOOL(DoublePrecisionFloatShaderOps)
 D3D_FEATURE_BOOL(WaveOps)
+D3D_FEATURE_BOOL(BarycentricsSupported)
+D3D_FEATURE_BOOL(PSSpecifiedStencilRefSupported)
+D3D_FEATURE_BOOL(
+    VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation)
 #undef D3D_FEATURE_BOOL
 #endif
 
 #ifdef D3D_FEATURE_UINT
+D3D_FEATURE_UINT(ResourceBindingTier)
+D3D_FEATURE_UINT(TiledResourcesTier)
 D3D_FEATURE_UINT(WaveLaneCountMin)
 D3D_FEATURE_UINT(WaveLaneCountMax)
 D3D_FEATURE_UINT(TotalLaneCount)

@@ -16,6 +16,7 @@
 #include "Support/VkError.h"
 #include "VKResources.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FormatVariadic.h"
@@ -81,10 +82,20 @@ static VkDescriptorType getDescriptorType(const ResourceKind RK) {
   case ResourceKind::RWBuffer:
     return VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
 
+  case ResourceKind::Texture1D:
+  case ResourceKind::Texture1DArray:
   case ResourceKind::Texture2D:
+  case ResourceKind::Texture2DArray:
+  case ResourceKind::Texture3D:
+  case ResourceKind::TextureCube:
+  case ResourceKind::TextureCubeArray:
     return VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 
+  case ResourceKind::RWTexture1D:
+  case ResourceKind::RWTexture1DArray:
   case ResourceKind::RWTexture2D:
+  case ResourceKind::RWTexture2DArray:
+  case ResourceKind::RWTexture3D:
     return VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 
   case ResourceKind::ByteAddressBuffer:
@@ -104,6 +115,100 @@ static VkDescriptorType getDescriptorType(const ResourceKind RK) {
     return VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
   }
   llvm_unreachable("All cases handled");
+}
+
+namespace {
+
+// DXC's SPIR-V backend lowers `ResourceDescriptorHeap` /
+// `SamplerDescriptorHeap` accesses into unbounded runtime arrays living in
+// descriptor set 0. Each heap takes a single binding, picked from the bindings
+// left unused by the explicitly bound resources, in the order resource heap,
+// sampler heap, then the counters belonging to the resource heap. If more than
+// one resource type is read from the resource heap, DXC emits one runtime array
+// per type, all aliasing that same binding, which Vulkan can only express with
+// VK_DESCRIPTOR_TYPE_MUTABLE_EXT. See the
+// "ResourceDescriptorHeaps & SamplerDescriptorHeaps" section of DXC's
+// docs/SPIR-V.rst.
+struct DescriptorHeapLayout {
+  static constexpr uint32_t NoBinding = ~0U;
+  uint32_t ResourceHeapBinding = NoBinding;
+  uint32_t SamplerHeapBinding = NoBinding;
+  uint32_t CounterHeapBinding = NoBinding;
+  uint32_t ResourceHeapSize = 0;
+  uint32_t SamplerHeapSize = 0;
+  uint32_t CounterHeapSize = 0;
+  llvm::SmallVector<VkDescriptorType, 4> ResourceHeapTypes;
+
+  bool hasResourceHeap() const { return ResourceHeapBinding != NoBinding; }
+  bool hasSamplerHeap() const { return SamplerHeapBinding != NoBinding; }
+  bool hasCounterHeap() const { return CounterHeapBinding != NoBinding; }
+  bool empty() const { return !hasResourceHeap() && !hasSamplerHeap(); }
+  bool needsMutableDescriptorType() const {
+    return ResourceHeapTypes.size() > 1;
+  }
+  VkDescriptorType getResourceHeapDescriptorType() const {
+    assert(hasResourceHeap() && "No resource heap in this pipeline");
+    return needsMutableDescriptorType() ? VK_DESCRIPTOR_TYPE_MUTABLE_EXT
+                                        : ResourceHeapTypes[0];
+  }
+  void addResourceHeapType(ResourceKind RK) {
+    const VkDescriptorType Type = getDescriptorType(RK);
+    if (!llvm::is_contained(ResourceHeapTypes, Type))
+      ResourceHeapTypes.push_back(Type);
+  }
+};
+
+} // namespace
+
+static DescriptorHeapLayout
+computeDescriptorHeapLayout(const BindingsDesc &Bindings) {
+  DescriptorHeapLayout Layout;
+  llvm::SmallDenseSet<uint32_t, 8> UsedBindings;
+  bool UsesSamplerHeap = false;
+  bool UsesCounterHeap = false;
+
+  for (size_t SetIdx = 0, SetCount = Bindings.DescriptorSetDescs.size();
+       SetIdx < SetCount; ++SetIdx) {
+    for (const ResourceBindingDesc &RB :
+         Bindings.DescriptorSetDescs[SetIdx].ResourceBindings) {
+      if (!RB.HeapIndex) {
+        // The heaps are allocated out of the bindings left free in set 0.
+        if (SetIdx == 0 && RB.VKBinding) {
+          UsedBindings.insert(RB.VKBinding->Binding);
+          if (RB.VKBinding->CounterBinding)
+            UsedBindings.insert(*RB.VKBinding->CounterBinding);
+        }
+        continue;
+      }
+      const uint32_t End = *RB.HeapIndex + RB.DescriptorCount;
+      if (RB.Kind == ResourceKind::Sampler) {
+        UsesSamplerHeap = true;
+        Layout.SamplerHeapSize = std::max(Layout.SamplerHeapSize, End);
+      } else {
+        Layout.ResourceHeapSize = std::max(Layout.ResourceHeapSize, End);
+        Layout.addResourceHeapType(RB.Kind);
+        // A counter shares the heap index of the resource it belongs to.
+        if (RB.HasCounter) {
+          UsesCounterHeap = true;
+          Layout.CounterHeapSize = std::max(Layout.CounterHeapSize, End);
+        }
+      }
+    }
+  }
+
+  uint32_t NextBinding = 0;
+  auto TakeBinding = [&]() {
+    while (UsedBindings.contains(NextBinding))
+      ++NextBinding;
+    return NextBinding++;
+  };
+  if (!Layout.ResourceHeapTypes.empty())
+    Layout.ResourceHeapBinding = TakeBinding();
+  if (UsesSamplerHeap)
+    Layout.SamplerHeapBinding = TakeBinding();
+  if (UsesCounterHeap)
+    Layout.CounterHeapBinding = TakeBinding();
+  return Layout;
 }
 
 static VkFilter getVKFilter(FilterMode Mode) {
@@ -154,6 +259,24 @@ static VkCompareOp getVKCompareOp(CompareFunction Func) {
   llvm_unreachable("All compare op cases handled");
 }
 
+static VkPipelineDepthStencilStateCreateInfo
+getVKDepthStencilState(const StencilState &Stencil) {
+  VkPipelineDepthStencilStateCreateInfo Desc = {};
+  Desc.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+  Desc.depthTestEnable = VK_TRUE;
+  Desc.depthWriteEnable = VK_TRUE;
+  Desc.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+  Desc.stencilTestEnable = Stencil.Enabled;
+  Desc.front.failOp = VK_STENCIL_OP_KEEP;
+  Desc.front.passOp = VK_STENCIL_OP_KEEP;
+  Desc.front.depthFailOp = VK_STENCIL_OP_KEEP;
+  Desc.front.compareOp = getVKCompareOp(Stencil.ComparisonOp);
+  Desc.front.compareMask = 0xff;
+  Desc.front.writeMask = 0xff;
+  Desc.back = Desc.front;
+  return Desc;
+}
+
 static VkBufferUsageFlagBits getFlagBits(const ResourceKind RK) {
   switch (RK) {
   case ResourceKind::Buffer:
@@ -167,8 +290,18 @@ static VkBufferUsageFlagBits getFlagBits(const ResourceKind RK) {
     return VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
   case ResourceKind::ConstantBuffer:
     return VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+  case ResourceKind::Texture1D:
+  case ResourceKind::RWTexture1D:
+  case ResourceKind::Texture1DArray:
+  case ResourceKind::RWTexture1DArray:
   case ResourceKind::Texture2D:
   case ResourceKind::RWTexture2D:
+  case ResourceKind::Texture2DArray:
+  case ResourceKind::RWTexture2DArray:
+  case ResourceKind::Texture3D:
+  case ResourceKind::RWTexture3D:
+  case ResourceKind::TextureCube:
+  case ResourceKind::TextureCubeArray:
   case ResourceKind::Sampler:
   case ResourceKind::SampledTexture2D:
   case ResourceKind::AccelerationStructure:
@@ -180,10 +313,26 @@ static VkBufferUsageFlagBits getFlagBits(const ResourceKind RK) {
 
 static VkImageViewType getImageViewType(const ResourceKind RK) {
   switch (RK) {
+  case ResourceKind::Texture1D:
+  case ResourceKind::RWTexture1D:
+    return VK_IMAGE_VIEW_TYPE_1D;
+  case ResourceKind::Texture1DArray:
+  case ResourceKind::RWTexture1DArray:
+    return VK_IMAGE_VIEW_TYPE_1D_ARRAY;
   case ResourceKind::Texture2D:
   case ResourceKind::RWTexture2D:
   case ResourceKind::SampledTexture2D:
     return VK_IMAGE_VIEW_TYPE_2D;
+  case ResourceKind::Texture2DArray:
+  case ResourceKind::RWTexture2DArray:
+    return VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+  case ResourceKind::Texture3D:
+  case ResourceKind::RWTexture3D:
+    return VK_IMAGE_VIEW_TYPE_3D;
+  case ResourceKind::TextureCube:
+    return VK_IMAGE_VIEW_TYPE_CUBE;
+  case ResourceKind::TextureCubeArray:
+    return VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
   case ResourceKind::Buffer:
   case ResourceKind::RWBuffer:
   case ResourceKind::ByteAddressBuffer:
@@ -198,16 +347,123 @@ static VkImageViewType getImageViewType(const ResourceKind RK) {
   llvm_unreachable("All cases handled");
 }
 
+static VkImageType getVKImageType(ResourceDimension Dim) {
+  switch (Dim) {
+  case ResourceDimension::Dim1D:
+    return VK_IMAGE_TYPE_1D;
+  case ResourceDimension::Dim2D:
+  case ResourceDimension::Cube:
+    // A cube map is a 2D image with six layers per cube.
+    return VK_IMAGE_TYPE_2D;
+  case ResourceDimension::Dim3D:
+    return VK_IMAGE_TYPE_3D;
+  }
+  llvm_unreachable("All texture dimensions handled");
+}
+
 static VkImageType getVKImageType(const ResourceKind RK) {
   switch (RK) {
+  case ResourceKind::Texture1D:
+  case ResourceKind::RWTexture1D:
+  case ResourceKind::Texture1DArray:
+  case ResourceKind::RWTexture1DArray:
+    return getVKImageType(ResourceDimension::Dim1D);
   case ResourceKind::Texture2D:
   case ResourceKind::RWTexture2D:
   case ResourceKind::SampledTexture2D:
-    return VK_IMAGE_TYPE_2D;
+  case ResourceKind::Texture2DArray:
+  case ResourceKind::RWTexture2DArray:
+    // Texture arrays are 2D images with more than one layer.
+    return getVKImageType(ResourceDimension::Dim2D);
+  case ResourceKind::Texture3D:
+  case ResourceKind::RWTexture3D:
+    return getVKImageType(ResourceDimension::Dim3D);
+  case ResourceKind::TextureCube:
+  case ResourceKind::TextureCubeArray:
+    return getVKImageType(ResourceDimension::Cube);
   default:
     llvm_unreachable("Unsupported image kind");
   }
   llvm_unreachable("All cases handled");
+}
+
+static VkImageAspectFlags getVKAspectMask(const CPUBuffer &B) {
+  return B.Format == DataFormat::Depth32 ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                         : VK_IMAGE_ASPECT_COLOR_BIT;
+}
+
+// The full subresource range (every mip of every array slice) of a pipeline
+// texture resource.
+static VkImageSubresourceRange getVKFullSubresourceRange(const CPUBuffer &B) {
+  VkImageSubresourceRange SubRange = {};
+  SubRange.aspectMask = getVKAspectMask(B);
+  SubRange.baseMipLevel = 0;
+  SubRange.levelCount = B.OutputProps.MipLevels;
+  SubRange.baseArrayLayer = 0;
+  SubRange.layerCount = B.OutputProps.ArraySlices;
+  return SubRange;
+}
+
+// Build the buffer <-> image copy regions covering every (mip, slice)
+// subresource of a texture. Vulkan staging buffers are tightly packed and
+// ordered slice-major (the full mip chain of slice 0, then the mip chain of
+// slice 1, and so on), matching `computeTightTextureUploadLayout` and D3D12's
+// `Mip + Slice * MipLevels` subresource ordering, so the same data feeds both
+// backends.
+static llvm::SmallVector<VkBufferImageCopy>
+getTextureCopyRegions(const TextureCreateDesc &Desc) {
+  const VkImageAspectFlags AspectMask = isDepthFormat(Desc.Fmt)
+                                            ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                            : VK_IMAGE_ASPECT_COLOR_BIT;
+  const uint32_t ElementSize = getFormatSizeInBytes(Desc.Fmt);
+  llvm::SmallVector<VkBufferImageCopy> Regions;
+  Regions.reserve(Desc.getSubresourceCount());
+  uint64_t CurrentOffset = 0;
+  for (uint32_t Slice = 0; Slice < Desc.ArraySlices; ++Slice) {
+    for (uint32_t Mip = 0; Mip < Desc.MipLevels; ++Mip) {
+      const uint32_t MipWidth = Desc.getMipWidth(Mip);
+      const uint32_t MipHeight = Desc.getMipHeight(Mip);
+      VkBufferImageCopy Region = {};
+      Region.bufferOffset = CurrentOffset;
+      Region.imageSubresource.aspectMask = AspectMask;
+      Region.imageSubresource.mipLevel = Mip;
+      Region.imageSubresource.baseArrayLayer = Slice;
+      Region.imageSubresource.layerCount = 1;
+      Region.imageExtent = {MipWidth, MipHeight, 1};
+      Regions.push_back(Region);
+      CurrentOffset += uint64_t(MipWidth) * MipHeight * ElementSize;
+    }
+  }
+  return Regions;
+}
+
+// As above, for a legacy pipeline texture resource.
+static llvm::SmallVector<VkBufferImageCopy>
+getTextureCopyRegions(const CPUBuffer &B) {
+  const VkImageAspectFlags AspectMask = getVKAspectMask(B);
+  llvm::SmallVector<VkBufferImageCopy> Regions;
+  uint64_t CurrentOffset = 0;
+  for (int Slice = 0; Slice < B.OutputProps.ArraySlices; ++Slice) {
+    for (int Mip = 0; Mip < B.OutputProps.MipLevels; ++Mip) {
+      VkBufferImageCopy Region = {};
+      Region.bufferOffset = CurrentOffset;
+      Region.imageSubresource.aspectMask = AspectMask;
+      Region.imageSubresource.mipLevel = Mip;
+      Region.imageSubresource.baseArrayLayer = Slice;
+      Region.imageSubresource.layerCount = 1;
+      Region.imageExtent.width =
+          std::max(1u, static_cast<uint32_t>(B.OutputProps.Width) >> Mip);
+      Region.imageExtent.height =
+          std::max(1u, static_cast<uint32_t>(B.OutputProps.Height) >> Mip);
+      Region.imageExtent.depth =
+          std::max(1u, static_cast<uint32_t>(B.OutputProps.Depth) >> Mip);
+      Regions.push_back(Region);
+      CurrentOffset += static_cast<uint64_t>(Region.imageExtent.width) *
+                       Region.imageExtent.height * Region.imageExtent.depth *
+                       B.getElementSize();
+    }
+  }
+  return Regions;
 }
 
 static VkShaderStageFlagBits getShaderStageFlag(Stages Stage) {
@@ -256,6 +512,26 @@ static VkPrimitiveTopology getVkPrimitiveTopology(PrimitiveTopology Topology) {
     return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
   }
   llvm_unreachable("All PrimitiveTopology cases handled");
+}
+
+static VkExtent2D getVkFragmentShadingRateExtent(FragmentShadingRate Rate) {
+  switch (Rate) {
+  case FragmentShadingRate::Rate1x1:
+    return {1, 1};
+  case FragmentShadingRate::Rate1x2:
+    return {1, 2};
+  case FragmentShadingRate::Rate2x1:
+    return {2, 1};
+  case FragmentShadingRate::Rate2x2:
+    return {2, 2};
+  case FragmentShadingRate::Rate2x4:
+    return {2, 4};
+  case FragmentShadingRate::Rate4x2:
+    return {4, 2};
+  case FragmentShadingRate::Rate4x4:
+    return {4, 4};
+  }
+  llvm_unreachable("All FragmentShadingRate cases handled");
 }
 
 static std::string getMessageSeverityString(
@@ -603,6 +879,17 @@ public:
 
   static bool classof(const offloadtest::Texture *T) {
     return T->getAPI() == GPUAPI::Vulkan;
+  }
+};
+
+class VulkanSampler : public offloadtest::Sampler {
+public:
+  SamplerCreateDesc Desc;
+
+  const SamplerCreateDesc &getDesc() const override { return Desc; }
+
+  static bool classof(const offloadtest::Sampler *S) {
+    return S->getAPI() == GPUAPI::Vulkan;
   }
 };
 
@@ -1019,7 +1306,7 @@ class VKComputeEncoder : public offloadtest::ComputeEncoder {
   }
 
 public:
-  VKComputeEncoder(VulkanCommandBuffer &CB)
+  explicit VKComputeEncoder(VulkanCommandBuffer &CB)
       : ComputeEncoder(GPUAPI::Vulkan), CB(CB) {}
 
   ~VKComputeEncoder() override { endEncoding(); }
@@ -1086,11 +1373,15 @@ public:
                              VK_ACCESS_TRANSFER_WRITE_BIT);
     CB.flushBarrier();
 
+    const llvm::SmallVector<VkBufferImageCopy> Regions =
+        getTextureCopyRegions(VKDst.Desc);
+
     insertDebugSignpost(
-        llvm::formatv("copyTextureToBuffer {0} -> {1}", VKSrc.Name, VKDst.Name)
+        llvm::formatv("copyBufferToTexture {0} -> {1}", VKSrc.Name, VKDst.Name)
             .str());
     vkCmdCopyBufferToImage(CB.CmdBuffer, VKSrc.Buffer, VKDst.Image,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, nullptr);
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, Regions.size(),
+                           Regions.data());
 
     CB.addImageTransition(VK_ACCESS_TRANSFER_WRITE_BIT, /*SrcAccessMask*/
                           VK_ACCESS_NONE,               /*DstAccessMask*/
@@ -1142,15 +1433,72 @@ public:
     insertDebugSignpost(
         llvm::formatv("copyTextureToBuffer {0} -> {1}", VKSrc.Name, VKDst.Name)
             .str());
+    const llvm::SmallVector<VkBufferImageCopy> Regions =
+        getTextureCopyRegions(VKSrc.Desc);
     vkCmdCopyImageToBuffer(CB.CmdBuffer, VKSrc.Image,
                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VKDst.Buffer,
-                           0, nullptr);
+                           Regions.size(), Regions.data());
 
     CB.addImageTransition(VK_ACCESS_TRANSFER_READ_BIT, /*SrcAccessMask*/
                           VK_ACCESS_NONE,              /*DstAccessMask*/
                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, /*OldLayout*/
                           VKSrc.preferredLayoutOrUndefined(),   /*NewLayout*/
                           VKSrc);
+
+    return llvm::Error::success();
+  }
+
+  llvm::Error resolveTexture(offloadtest::Texture &Src,
+                             offloadtest::Texture &Dst) override {
+    if (auto Err = validateResolve(Src, Dst))
+      return Err;
+    if (isDepthFormat(Src.getDesc().Fmt))
+      return llvm::createStringError(
+          std::errc::not_supported,
+          "vkCmdResolveImage only supports color images.");
+
+    auto &VKSrc = llvm::cast<VulkanTexture>(Src);
+    auto &VKDst = llvm::cast<VulkanTexture>(Dst);
+
+    CB.addImageTransition(CB.PendingSrcAccess,                /*SrcAccessMask*/
+                          VK_ACCESS_TRANSFER_READ_BIT,        /*DstAccessMask*/
+                          VKSrc.preferredLayoutOrUndefined(), /*OldLayout*/
+                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, /*NewLayout*/
+                          VKSrc);
+    CB.addImageTransition(CB.PendingSrcAccess,                /*SrcAccessMask*/
+                          VK_ACCESS_TRANSFER_WRITE_BIT,       /*DstAccessMask*/
+                          VKDst.preferredLayoutOrUndefined(), /*OldLayout*/
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, /*NewLayout*/
+                          VKDst);
+
+    CB.addPendingBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_ACCESS_TRANSFER_READ_BIT |
+                             VK_ACCESS_TRANSFER_WRITE_BIT);
+    CB.flushBarrier();
+
+    VkImageResolve Region = {};
+    Region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    Region.srcSubresource.layerCount = 1;
+    Region.dstSubresource = Region.srcSubresource;
+    Region.extent = {VKSrc.Desc.Width, VKSrc.Desc.Height, 1};
+
+    insertDebugSignpost(
+        llvm::formatv("resolveTexture {0} -> {1}", VKSrc.Name, VKDst.Name)
+            .str());
+    vkCmdResolveImage(CB.CmdBuffer, VKSrc.Image,
+                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VKDst.Image,
+                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &Region);
+
+    CB.addImageTransition(VK_ACCESS_TRANSFER_READ_BIT, /*SrcAccessMask*/
+                          VK_ACCESS_NONE,              /*DstAccessMask*/
+                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, /*OldLayout*/
+                          VKSrc.preferredLayoutOrUndefined(),   /*NewLayout*/
+                          VKSrc);
+    CB.addImageTransition(VK_ACCESS_TRANSFER_WRITE_BIT, /*SrcAccessMask*/
+                          VK_ACCESS_NONE,               /*DstAccessMask*/
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, /*OldLayout*/
+                          VKDst.preferredLayoutOrUndefined(),   /*NewLayout*/
+                          VKDst);
 
     return llvm::Error::success();
   }
@@ -1223,28 +1571,30 @@ public:
     CB.insertDebugSignpost(Label);
   }
 
-  void setViewport(const offloadtest::Viewport &VP) override {
-    // Negative viewport height (with Y origin at the bottom) flips clip->
-    // framebuffer Y the same way DX12 and Metal do, so a CCW-in-clip-space
-    // triangle is front-facing on every backend.
-    VkViewport VKVP = {};
-    VKVP.x = VP.X;
-    VKVP.y = VP.Y + VP.Height;
-    VKVP.width = VP.Width;
-    VKVP.height = -VP.Height;
-    VKVP.minDepth = VP.MinDepth;
-    VKVP.maxDepth = VP.MaxDepth;
-    vkCmdSetViewport(CB.CmdBuffer, 0, 1, &VKVP);
+  void setViewports(llvm::ArrayRef<offloadtest::Viewport> VPs) override {
+    assert(!VPs.empty() && "At least one viewport is required.");
+    assert(VPs.size() <= offloadtest::MaxViewports &&
+           "Viewport count exceeds the guaranteed Vulkan maxViewports.");
+    llvm::SmallVector<VkViewport, offloadtest::MaxViewports> VKVPs;
+    for (const offloadtest::Viewport &VP : VPs) {
+      // Flip framebuffer Y to match D3D12 and Metal clip-space winding.
+      VKVPs.push_back({VP.X, VP.Y + VP.Height, VP.Width, -VP.Height,
+                       VP.MinDepth, VP.MaxDepth});
+    }
+    vkCmdSetViewport(CB.CmdBuffer, 0, static_cast<uint32_t>(VKVPs.size()),
+                     VKVPs.data());
     ViewportSet = true;
   }
 
-  void setScissor(const offloadtest::ScissorRect &Rect) override {
-    VkRect2D VKRect = {};
-    VKRect.offset.x = Rect.X;
-    VKRect.offset.y = Rect.Y;
-    VKRect.extent.width = Rect.Width;
-    VKRect.extent.height = Rect.Height;
-    vkCmdSetScissor(CB.CmdBuffer, 0, 1, &VKRect);
+  void setScissors(llvm::ArrayRef<offloadtest::ScissorRect> Rects) override {
+    assert(!Rects.empty() && "At least one scissor rectangle is required.");
+    assert(Rects.size() <= offloadtest::MaxViewports &&
+           "Scissor count exceeds the guaranteed Vulkan maxViewports.");
+    llvm::SmallVector<VkRect2D, offloadtest::MaxViewports> VKRects;
+    for (const offloadtest::ScissorRect &Rect : Rects)
+      VKRects.push_back({{Rect.X, Rect.Y}, {Rect.Width, Rect.Height}});
+    vkCmdSetScissor(CB.CmdBuffer, 0, static_cast<uint32_t>(VKRects.size()),
+                    VKRects.data());
     ScissorSet = true;
   }
 
@@ -1358,6 +1708,13 @@ private:
 
   bool HasASSupport = false;
   bool HasRTPipelineSupport = false;
+  bool HasDescriptorIndexing = false;
+  bool HasMutableDescriptorType = false;
+  bool HasFragmentShadingRateSupport = false;
+#ifdef VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME
+  PFN_vkGetPhysicalDeviceFragmentShadingRatesKHR
+      GetPhysicalDeviceFragmentShadingRates = nullptr;
+#endif
   struct ASFunctions {
     PFN_vkCreateAccelerationStructureKHR Create = nullptr;
     PFN_vkDestroyAccelerationStructureKHR Destroy = nullptr;
@@ -1442,6 +1799,7 @@ private:
   struct InvocationState {
     std::unique_ptr<VulkanCommandBuffer> CB;
     VkDescriptorPool Pool = VK_NULL_HANDLE;
+    DescriptorHeapLayout HeapLayout;
 
     std::unique_ptr<PipelineState> Pipeline;
     // Lifetime-tied to the pipeline; only set for RT pipelines.
@@ -1449,6 +1807,7 @@ private:
 
     std::unique_ptr<offloadtest::RenderPass> RenderPass;
     std::unique_ptr<offloadtest::Texture> RenderTarget;
+    std::unique_ptr<offloadtest::Texture> ResolveTarget;
     std::unique_ptr<offloadtest::Buffer> RTReadback;
     std::unique_ptr<offloadtest::Texture> DepthStencil;
     std::unique_ptr<offloadtest::Buffer> VB;
@@ -1461,8 +1820,11 @@ private:
     // Parallel-indexed to `P.AccelStructs.BLAS`.
     llvm::SmallVector<std::unique_ptr<offloadtest::AccelerationStructure>>
         BLASes;
-    // Keyed by `TLASDesc::Name`.
-    llvm::StringMap<std::unique_ptr<offloadtest::AccelerationStructure>> TLASes;
+    // Keyed by `TLASDesc::Name`; each value holds `TLASDesc::ArraySize`
+    // handles (one per descriptor-array element).
+    llvm::StringMap<
+        llvm::SmallVector<std::unique_ptr<offloadtest::AccelerationStructure>>>
+        TLASes;
     // Vertex/index buffers consumed during AS builds; must outlive submission.
     llvm::SmallVector<std::unique_ptr<offloadtest::Buffer>> ASInputBuffers;
   };
@@ -1552,6 +1914,18 @@ public:
 
     llvm::SmallVector<const char *> EnabledDeviceExtensions;
 
+    if (isExtensionSupported(AvailableDeviceExtensions,
+                             VK_NV_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME))
+      EnabledDeviceExtensions.push_back(
+          VK_NV_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME);
+
+#ifdef VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME
+    if (isExtensionSupported(AvailableDeviceExtensions,
+                             VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME))
+      EnabledDeviceExtensions.push_back(
+          VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
+#endif
+
 #ifdef VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME
     const bool HasShaderImageAtomicInt64Ext =
         isExtensionSupported(AvailableDeviceExtensions,
@@ -1566,6 +1940,63 @@ public:
     }
 #endif
 
+    bool HasShaderAtomicFloatExt = isExtensionSupported(
+        AvailableDeviceExtensions, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
+    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT SupportedAtomicFloat{};
+    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT EnabledAtomicFloat{};
+    if (HasShaderAtomicFloatExt) {
+      // Probe on a separate chain: float atomics are optional per-type, thus
+      // an extension with both 32-bit bools false is dropped, not an error.
+      SupportedAtomicFloat.sType =
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+      VkPhysicalDeviceFeatures2 ProbeFeatures{};
+      ProbeFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+      ProbeFeatures.pNext = &SupportedAtomicFloat;
+      vkGetPhysicalDeviceFeatures2(PhysicalDevice, &ProbeFeatures);
+      HasShaderAtomicFloatExt =
+          SupportedAtomicFloat.shaderSharedFloat32Atomics ||
+          SupportedAtomicFloat.shaderBufferFloat32Atomics;
+    }
+
+#ifdef VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME
+    const bool HasFragmentShaderBarycentricExt =
+        isExtensionSupported(AvailableDeviceExtensions,
+                             VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+    VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR
+        FeaturesFragmentShaderBarycentric{};
+    if (HasFragmentShaderBarycentricExt) {
+      FeaturesFragmentShaderBarycentric.sType =
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR;
+      FeaturesFragmentShaderBarycentric.pNext = Features.pNext;
+      Features.pNext = &FeaturesFragmentShaderBarycentric;
+    }
+#endif
+#ifdef VK_EXT_SHADER_LONG_VECTOR_EXTENSION_NAME
+    const bool HasShaderLongVectorExt = isExtensionSupported(
+        AvailableDeviceExtensions, VK_EXT_SHADER_LONG_VECTOR_EXTENSION_NAME);
+    VkPhysicalDeviceShaderLongVectorFeaturesEXT FeaturesLongVector{};
+    if (HasShaderLongVectorExt) {
+      FeaturesLongVector.sType =
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_LONG_VECTOR_FEATURES_EXT;
+      FeaturesLongVector.pNext = Features.pNext;
+      Features.pNext = &FeaturesLongVector;
+    }
+#endif
+#ifdef VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME
+    const bool HasFragmentShadingRateExt = isExtensionSupported(
+        AvailableDeviceExtensions, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR
+        SupportedFragmentShadingRate{};
+    if (HasFragmentShadingRateExt) {
+      SupportedFragmentShadingRate.sType =
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR;
+      VkPhysicalDeviceFeatures2 ProbeFeatures{};
+      ProbeFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+      ProbeFeatures.pNext = &SupportedFragmentShadingRate;
+      vkGetPhysicalDeviceFeatures2(PhysicalDevice, &ProbeFeatures);
+    }
+#endif
+
     const bool HasMeshShader = isExtensionSupported(
         AvailableDeviceExtensions, VK_EXT_MESH_SHADER_EXTENSION_NAME);
     VkPhysicalDeviceMeshShaderFeaturesEXT MeshFeatures{};
@@ -1574,6 +2005,18 @@ public:
           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
       MeshFeatures.pNext = Features.pNext;
       Features.pNext = &MeshFeatures;
+    }
+
+    const bool HasMutableDescriptorTypeExt =
+        isExtensionSupported(AvailableDeviceExtensions,
+                             VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME);
+    VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT
+        MutableDescriptorFeatures{};
+    if (HasMutableDescriptorTypeExt) {
+      MutableDescriptorFeatures.sType =
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
+      MutableDescriptorFeatures.pNext = Features.pNext;
+      Features.pNext = &MutableDescriptorFeatures;
     }
 
     const bool HasASExts =
@@ -1652,6 +2095,16 @@ public:
       EnabledDeviceExtensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
     }
 
+    if (HasMutableDescriptorTypeExt) {
+      if (!MutableDescriptorFeatures.mutableDescriptorType)
+        return llvm::createStringError(
+            std::errc::not_supported,
+            "Device advertises %s but reports mutableDescriptorType=0",
+            VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME);
+      EnabledDeviceExtensions.push_back(
+          VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME);
+    }
+
 #ifdef VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME
     if (HasShaderImageAtomicInt64Ext) {
       if (!FeaturesImageAtomicInt64.shaderImageInt64Atomics)
@@ -1662,6 +2115,59 @@ public:
       FeaturesImageAtomicInt64.sparseImageInt64Atomics = 0;
       EnabledDeviceExtensions.push_back(
           VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
+    }
+#endif
+
+    if (HasShaderAtomicFloatExt) {
+      // Copy only the two bools the probe reported; the rest stay zero. This
+      // joins the chain after the query, which would overwrite these fields.
+      EnabledAtomicFloat.sType =
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+      EnabledAtomicFloat.shaderSharedFloat32Atomics =
+          SupportedAtomicFloat.shaderSharedFloat32Atomics;
+      EnabledAtomicFloat.shaderBufferFloat32Atomics =
+          SupportedAtomicFloat.shaderBufferFloat32Atomics;
+      EnabledAtomicFloat.pNext = Features.pNext;
+      Features.pNext = &EnabledAtomicFloat;
+      EnabledDeviceExtensions.push_back(
+          VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
+    }
+
+#ifdef VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME
+    if (HasFragmentShaderBarycentricExt) {
+      if (!FeaturesFragmentShaderBarycentric.fragmentShaderBarycentric)
+        return llvm::createStringError(
+            std::errc::not_supported,
+            "Device advertises %s but reports fragmentShaderBarycentric=0",
+            VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+      EnabledDeviceExtensions.push_back(
+          VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+    }
+#endif
+#ifdef VK_EXT_SHADER_LONG_VECTOR_EXTENSION_NAME
+    if (HasShaderLongVectorExt) {
+      if (!FeaturesLongVector.longVector)
+        return llvm::createStringError(
+            std::errc::not_supported,
+            "Device advertises %s but reports longVector=0",
+            VK_EXT_SHADER_LONG_VECTOR_EXTENSION_NAME);
+      EnabledDeviceExtensions.push_back(
+          VK_EXT_SHADER_LONG_VECTOR_EXTENSION_NAME);
+    }
+#endif
+#ifdef VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR EnabledFragmentShadingRate{};
+    const bool EnableFragmentShadingRate =
+        HasFragmentShadingRateExt &&
+        SupportedFragmentShadingRate.pipelineFragmentShadingRate;
+    if (EnableFragmentShadingRate) {
+      EnabledFragmentShadingRate.sType =
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR;
+      EnabledFragmentShadingRate.pipelineFragmentShadingRate = VK_TRUE;
+      EnabledFragmentShadingRate.pNext = Features.pNext;
+      Features.pNext = &EnabledFragmentShadingRate;
+      EnabledDeviceExtensions.push_back(
+          VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
     }
 #endif
 
@@ -1744,6 +2250,27 @@ public:
     auto Dev = std::make_unique<VulkanDevice>(
         Instance, PhysicalDevice, Props, Device, std::move(GraphicsQueue),
         std::move(InstanceLayers), std::move(AvailableDeviceExtensions));
+
+    // Directly indexed resources are bound as sparsely populated unbounded
+    // arrays, which needs the descriptor indexing features core since 1.2.
+    Dev->HasDescriptorIndexing = HasVulkan12 &&
+                                 Features12.runtimeDescriptorArray &&
+                                 Features12.descriptorBindingPartiallyBound;
+    Dev->HasMutableDescriptorType = HasMutableDescriptorTypeExt;
+#ifdef VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME
+    Dev->HasFragmentShadingRateSupport = EnableFragmentShadingRate;
+    if (EnableFragmentShadingRate) {
+      Dev->GetPhysicalDeviceFragmentShadingRates =
+          reinterpret_cast<PFN_vkGetPhysicalDeviceFragmentShadingRatesKHR>(
+              vkGetInstanceProcAddr(
+                  Instance->Instance,
+                  "vkGetPhysicalDeviceFragmentShadingRatesKHR"));
+      if (!Dev->GetPhysicalDeviceFragmentShadingRates)
+        return llvm::createStringError(
+            std::errc::function_not_supported,
+            "Failed to load vkGetPhysicalDeviceFragmentShadingRatesKHR.");
+    }
+#endif
 
     // Load acceleration-structure and ray-tracing-pipeline function pointers
     // after device creation. These two feature sets are independent; the RT
@@ -1879,6 +2406,17 @@ public:
 
   Queue &getGraphicsQueue() override { return GraphicsQueue; }
 
+  static VkDescriptorSetLayoutBinding createVkDescriptorSetLayoutBinding(
+      uint32_t Binding, VkDescriptorType DescriptorType,
+      uint32_t DescriptorCount, VkShaderStageFlags StageFlags) {
+    VkDescriptorSetLayoutBinding B = {};
+    B.binding = Binding;
+    B.descriptorType = DescriptorType;
+    B.descriptorCount = DescriptorCount;
+    B.stageFlags = StageFlags;
+    return B;
+  }
+
   llvm::Error
   createPipelineLayout(const BindingsDesc &BindingsDesc,
                        VkShaderStageFlags StageFlags,
@@ -1886,33 +2424,99 @@ public:
                        VkPipelineLayout &PipelineLayout) {
     assert(SetLayouts.empty() && "Output vector SetLayouts must be empty.");
 
+    const DescriptorHeapLayout HeapLayout =
+        computeDescriptorHeapLayout(BindingsDesc);
+
     // Build descriptor set layouts from BindingsDesc.
-    for (const DescriptorSetLayoutDesc &SetDesc :
-         BindingsDesc.DescriptorSetDescs) {
+    for (size_t SetIdx = 0, SetCount = BindingsDesc.DescriptorSetDescs.size();
+         SetIdx < SetCount; ++SetIdx) {
       std::vector<VkDescriptorSetLayoutBinding> Binds;
-      for (const ResourceBindingDesc &RB : SetDesc.ResourceBindings) {
+      for (const ResourceBindingDesc &RB :
+           BindingsDesc.DescriptorSetDescs[SetIdx].ResourceBindings) {
+        // Heap-indexed resources are reached through the heap bindings added
+        // below instead of through a binding of their own.
+        if (RB.HeapIndex)
+          continue;
         const VulkanBinding VKBinding = RB.VKBinding.value();
 
-        VkDescriptorSetLayoutBinding B = {};
-        B.binding = VKBinding.Binding;
-        B.descriptorType = getDescriptorType(RB.Kind);
-        B.descriptorCount = RB.DescriptorCount;
-        B.stageFlags = StageFlags;
+        VkDescriptorSetLayoutBinding B = createVkDescriptorSetLayoutBinding(
+            VKBinding.Binding, getDescriptorType(RB.Kind), RB.DescriptorCount,
+            StageFlags);
         Binds.push_back(B);
 
         if (VKBinding.CounterBinding) {
-          VkDescriptorSetLayoutBinding CB = {};
-          CB.binding = *VKBinding.CounterBinding;
-          CB.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-          CB.descriptorCount = RB.DescriptorCount;
-          CB.stageFlags = StageFlags;
+          VkDescriptorSetLayoutBinding CB = createVkDescriptorSetLayoutBinding(
+              *VKBinding.CounterBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+              RB.DescriptorCount, StageFlags);
           Binds.push_back(CB);
         }
       }
+
+      // The descriptor heaps always live in set 0. Their entries are sparse,
+      // so the unwritten slots are declared as partially bound.
+      const bool AddHeaps = (SetIdx == 0) && !HeapLayout.empty();
+      llvm::SmallVector<VkDescriptorBindingFlags> BindingFlags;
+      size_t ResourceHeapBindIdx = 0;
+      if (AddHeaps) {
+        // Clear flags for all resources added to Binds so far.
+        BindingFlags.assign(Binds.size(), 0u);
+        if (HeapLayout.hasResourceHeap()) {
+          VkDescriptorSetLayoutBinding B = createVkDescriptorSetLayoutBinding(
+              HeapLayout.ResourceHeapBinding,
+              HeapLayout.getResourceHeapDescriptorType(),
+              HeapLayout.ResourceHeapSize, StageFlags);
+          ResourceHeapBindIdx = Binds.size();
+          Binds.push_back(B);
+          BindingFlags.push_back(VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT);
+        }
+        if (HeapLayout.hasSamplerHeap()) {
+          VkDescriptorSetLayoutBinding B = createVkDescriptorSetLayoutBinding(
+              HeapLayout.SamplerHeapBinding, VK_DESCRIPTOR_TYPE_SAMPLER,
+              HeapLayout.SamplerHeapSize, StageFlags);
+          Binds.push_back(B);
+          BindingFlags.push_back(VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT);
+        }
+        if (HeapLayout.hasCounterHeap()) {
+          VkDescriptorSetLayoutBinding B = createVkDescriptorSetLayoutBinding(
+              HeapLayout.CounterHeapBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+              HeapLayout.CounterHeapSize, StageFlags);
+          Binds.push_back(B);
+          BindingFlags.push_back(VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT);
+        }
+      }
+
       VkDescriptorSetLayoutCreateInfo SetCI = {};
       SetCI.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
       SetCI.bindingCount = static_cast<uint32_t>(Binds.size());
       SetCI.pBindings = Binds.data();
+
+      llvm::SmallVector<VkMutableDescriptorTypeListEXT, 8> MutableLists;
+      VkMutableDescriptorTypeCreateInfoEXT MutableCI = {};
+      VkDescriptorSetLayoutBindingFlagsCreateInfo FlagsCI = {};
+      if (AddHeaps) {
+        if (HeapLayout.needsMutableDescriptorType()) {
+          MutableLists.assign(Binds.size(), VkMutableDescriptorTypeListEXT{});
+          MutableLists[ResourceHeapBindIdx].descriptorTypeCount =
+              static_cast<uint32_t>(HeapLayout.ResourceHeapTypes.size());
+          MutableLists[ResourceHeapBindIdx].pDescriptorTypes =
+              HeapLayout.ResourceHeapTypes.data();
+          MutableCI.sType =
+              VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT;
+          MutableCI.mutableDescriptorTypeListCount =
+              static_cast<uint32_t>(MutableLists.size());
+          MutableCI.pMutableDescriptorTypeLists = MutableLists.data();
+          MutableCI.pNext = SetCI.pNext;
+          SetCI.pNext = &MutableCI;
+        }
+        // Add descriptor binding flags.
+        FlagsCI.sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+        FlagsCI.bindingCount = static_cast<uint32_t>(BindingFlags.size());
+        FlagsCI.pBindingFlags = BindingFlags.data();
+        FlagsCI.pNext = SetCI.pNext;
+        SetCI.pNext = &FlagsCI;
+      }
+
       VkDescriptorSetLayout SetLayout = VK_NULL_HANDLE;
       if (auto Err = VK::toError(
               vkCreateDescriptorSetLayout(Device, &SetCI, nullptr, &SetLayout),
@@ -2019,10 +2623,63 @@ public:
         Name, Device, Pipeline, PipelineLayout, std::move(SetLayouts));
   }
 
+  llvm::Expected<VkExtent2D>
+  getSupportedFragmentShadingRate(FragmentShadingRate Rate) const {
+    const VkExtent2D Requested = getVkFragmentShadingRateExtent(Rate);
+    if (Rate == FragmentShadingRate::Rate1x1)
+      return Requested;
+
+#ifdef VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME
+    if (!HasFragmentShadingRateSupport)
+      return llvm::createStringError(
+          std::errc::not_supported,
+          "The Vulkan device does not support pipeline fragment shading "
+          "rates.");
+
+    uint32_t RateCount = 0;
+    if (auto Err =
+            VK::toError(GetPhysicalDeviceFragmentShadingRates(
+                            PhysicalDevice, &RateCount, nullptr),
+                        "Failed to query Vulkan fragment shading rates."))
+      return std::move(Err);
+
+    llvm::SmallVector<VkPhysicalDeviceFragmentShadingRateKHR> Rates(RateCount);
+    for (auto &SupportedRate : Rates)
+      SupportedRate.sType =
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR;
+    if (auto Err =
+            VK::toError(GetPhysicalDeviceFragmentShadingRates(
+                            PhysicalDevice, &RateCount, Rates.data()),
+                        "Failed to query Vulkan fragment shading rates."))
+      return std::move(Err);
+
+    for (const auto &SupportedRate : Rates)
+      if (SupportedRate.fragmentSize.width == Requested.width &&
+          SupportedRate.fragmentSize.height == Requested.height &&
+          (SupportedRate.sampleCounts & VK_SAMPLE_COUNT_1_BIT))
+        return Requested;
+
+    return llvm::createStringError(
+        std::errc::not_supported,
+        "The Vulkan device does not support the requested fragment shading "
+        "rate for one sample per pixel.");
+#else
+    return llvm::createStringError(
+        std::errc::not_supported,
+        "The Vulkan headers do not support VK_KHR_fragment_shading_rate.");
+#endif
+  }
+
   llvm::Expected<std::unique_ptr<PipelineState>>
   createTraditionalRasterPipeline(
       llvm::StringRef Name, const BindingsDesc &BindingsDesc,
       const TraditionalRasterPipelineCreateDesc &Desc) override {
+    assert(Desc.ViewportCount > 0 &&
+           Desc.ViewportCount <= offloadtest::MaxViewports);
+    if (auto Err =
+            validateVulkanSampleCount(Desc.SampleCount, "Pipeline SampleCount"))
+      return Err;
+
     const ShaderContainer &VS = Desc.VS;
     const ShaderContainer &PS = Desc.PS;
     const std::optional<ShaderContainer> &HS = Desc.HS;
@@ -2165,6 +2822,7 @@ public:
 
     // Build a RenderPassDesc from the PSO's RT/DS formats.
     RenderPassDesc PassDesc;
+    PassDesc.SampleCount = Desc.SampleCount;
     PassDesc.ColorAttachments.reserve(RTFormats.size());
     for (const Format F : RTFormats) {
       ColorAttachmentFormatDesc CA = {};
@@ -2250,8 +2908,8 @@ public:
 
     VkPipelineViewportStateCreateInfo ViewportCI = {};
     ViewportCI.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
-    ViewportCI.viewportCount = 1;
-    ViewportCI.scissorCount = 1;
+    ViewportCI.viewportCount = Desc.ViewportCount;
+    ViewportCI.scissorCount = Desc.ViewportCount;
 
     const VkDynamicState DynStates[] = {VK_DYNAMIC_STATE_VIEWPORT,
                                         VK_DYNAMIC_STATE_SCISSOR};
@@ -2270,18 +2928,10 @@ public:
     VkPipelineMultisampleStateCreateInfo MultisampleCI = {};
     MultisampleCI.sType =
         VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    MultisampleCI.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    MultisampleCI.rasterizationSamples = getVulkanSampleCount(Desc.SampleCount);
 
-    VkPipelineDepthStencilStateCreateInfo DepthStencilCI = {};
-    DepthStencilCI.sType =
-        VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-    DepthStencilCI.depthTestEnable = VK_TRUE;
-    DepthStencilCI.depthWriteEnable = VK_TRUE;
-    DepthStencilCI.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
-    DepthStencilCI.back.failOp = VK_STENCIL_OP_KEEP;
-    DepthStencilCI.back.passOp = VK_STENCIL_OP_KEEP;
-    DepthStencilCI.back.compareOp = VK_COMPARE_OP_ALWAYS;
-    DepthStencilCI.front = DepthStencilCI.back;
+    VkPipelineDepthStencilStateCreateInfo DepthStencilCI =
+        getVKDepthStencilState(Desc.Stencil);
 
     llvm::SmallVector<VkPipelineColorBlendAttachmentState> BlendAttachments(
         RTFormats.size());
@@ -2294,6 +2944,28 @@ public:
 
     VkGraphicsPipelineCreateInfo PipelineCI = {};
     PipelineCI.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+#ifdef VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME
+    VkPipelineFragmentShadingRateStateCreateInfoKHR FragmentShadingRateCI{};
+    if (Desc.ShadingRate != FragmentShadingRate::Rate1x1) {
+      auto FragmentSizeOrErr =
+          getSupportedFragmentShadingRate(Desc.ShadingRate);
+      if (!FragmentSizeOrErr)
+        return FragmentSizeOrErr.takeError();
+      FragmentShadingRateCI.sType =
+          VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR;
+      FragmentShadingRateCI.fragmentSize = *FragmentSizeOrErr;
+      FragmentShadingRateCI.combinerOps[0] =
+          VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+      FragmentShadingRateCI.combinerOps[1] =
+          VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+      PipelineCI.pNext = &FragmentShadingRateCI;
+    }
+#else
+    if (Desc.ShadingRate != FragmentShadingRate::Rate1x1)
+      return llvm::createStringError(
+          std::errc::not_supported,
+          "The Vulkan headers do not support VK_KHR_fragment_shading_rate.");
+#endif
     PipelineCI.stageCount = static_cast<uint32_t>(ShaderStages.size());
     PipelineCI.pStages = ShaderStages.data();
     PipelineCI.pVertexInputState = &VertexInputCI;
@@ -2327,7 +2999,13 @@ public:
   llvm::Expected<std::unique_ptr<PipelineState>> createMeshShaderRasterPipeline(
       llvm::StringRef Name, const BindingsDesc &BindingsDesc,
       const MeshShaderRasterPipelineCreateDesc &Desc) override {
+    if (auto Err =
+            validateVulkanSampleCount(Desc.SampleCount, "Pipeline SampleCount"))
+      return Err;
+
     assert(Desc.RTFormats.size() <= 8);
+    assert(Desc.ViewportCount > 0 &&
+           Desc.ViewportCount <= offloadtest::MaxViewports);
 
     VkShaderStageFlags GraphicsFlags = VK_SHADER_STAGE_MESH_BIT_EXT;
     llvm::SmallVector<VkPipelineShaderStageCreateInfo, 3> ShaderStages;
@@ -2412,6 +3090,7 @@ public:
 
     // Build a RenderPassDesc from the PSO's RT/DS formats.
     RenderPassDesc PassDesc;
+    PassDesc.SampleCount = Desc.SampleCount;
     PassDesc.ColorAttachments.reserve(Desc.RTFormats.size());
     for (const Format F : Desc.RTFormats) {
       ColorAttachmentFormatDesc CA = {};
@@ -2444,8 +3123,8 @@ public:
 
     VkPipelineViewportStateCreateInfo ViewportCI = {};
     ViewportCI.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
-    ViewportCI.viewportCount = 1;
-    ViewportCI.scissorCount = 1;
+    ViewportCI.viewportCount = Desc.ViewportCount;
+    ViewportCI.scissorCount = Desc.ViewportCount;
 
     const VkDynamicState DynStates[] = {VK_DYNAMIC_STATE_VIEWPORT,
                                         VK_DYNAMIC_STATE_SCISSOR};
@@ -2464,18 +3143,10 @@ public:
     VkPipelineMultisampleStateCreateInfo MultisampleCI = {};
     MultisampleCI.sType =
         VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    MultisampleCI.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    MultisampleCI.rasterizationSamples = getVulkanSampleCount(Desc.SampleCount);
 
-    VkPipelineDepthStencilStateCreateInfo DepthStencilCI = {};
-    DepthStencilCI.sType =
-        VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-    DepthStencilCI.depthTestEnable = VK_TRUE;
-    DepthStencilCI.depthWriteEnable = VK_TRUE;
-    DepthStencilCI.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
-    DepthStencilCI.back.failOp = VK_STENCIL_OP_KEEP;
-    DepthStencilCI.back.passOp = VK_STENCIL_OP_KEEP;
-    DepthStencilCI.back.compareOp = VK_COMPARE_OP_ALWAYS;
-    DepthStencilCI.front = DepthStencilCI.back;
+    VkPipelineDepthStencilStateCreateInfo DepthStencilCI =
+        getVKDepthStencilState(Desc.Stencil);
 
     llvm::SmallVector<VkPipelineColorBlendAttachmentState> BlendAttachments(
         Desc.RTFormats.size());
@@ -2488,6 +3159,28 @@ public:
 
     VkGraphicsPipelineCreateInfo PipelineCI = {};
     PipelineCI.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+#ifdef VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME
+    VkPipelineFragmentShadingRateStateCreateInfoKHR FragmentShadingRateCI{};
+    if (Desc.ShadingRate != FragmentShadingRate::Rate1x1) {
+      auto FragmentSizeOrErr =
+          getSupportedFragmentShadingRate(Desc.ShadingRate);
+      if (!FragmentSizeOrErr)
+        return FragmentSizeOrErr.takeError();
+      FragmentShadingRateCI.sType =
+          VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR;
+      FragmentShadingRateCI.fragmentSize = *FragmentSizeOrErr;
+      FragmentShadingRateCI.combinerOps[0] =
+          VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+      FragmentShadingRateCI.combinerOps[1] =
+          VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+      PipelineCI.pNext = &FragmentShadingRateCI;
+    }
+#else
+    if (Desc.ShadingRate != FragmentShadingRate::Rate1x1)
+      return llvm::createStringError(
+          std::errc::not_supported,
+          "The Vulkan headers do not support VK_KHR_fragment_shading_rate.");
+#endif
     PipelineCI.stageCount = static_cast<uint32_t>(ShaderStages.size());
     PipelineCI.pStages = ShaderStages.data();
     PipelineCI.pViewportState = &ViewportCI;
@@ -2676,10 +3369,51 @@ public:
                                           SizeInBytes);
   }
 
+  // Framebuffer limits are format-independent; intersect them with the
+  // per-format image properties.
+  llvm::Error validateSampleCountSupport(const TextureCreateDesc &Desc,
+                                         const VkImageCreateInfo &ImageInfo) {
+    if (Desc.SampleCount == 1)
+      return llvm::Error::success();
+
+    VkImageFormatProperties FmtProps = {};
+    if (auto Err = VK::toError(
+            vkGetPhysicalDeviceImageFormatProperties(
+                PhysicalDevice, ImageInfo.format, ImageInfo.imageType,
+                ImageInfo.tiling, ImageInfo.usage, ImageInfo.flags, &FmtProps),
+            "Format is not supported for the requested image usage."))
+      return Err;
+
+    VkSampleCountFlags Supported = FmtProps.sampleCounts;
+    if (isDepthFormat(Desc.Fmt)) {
+      Supported &= Props.limits.framebufferDepthSampleCounts;
+      if (isStencilFormat(Desc.Fmt))
+        Supported &= Props.limits.framebufferStencilSampleCounts;
+    } else {
+      Supported &= Props.limits.framebufferColorSampleCounts;
+    }
+    const VkSampleCountFlagBits Wanted = getVulkanSampleCount(Desc.SampleCount);
+    if ((Supported & Wanted) == 0)
+      return llvm::createStringError(
+          std::errc::not_supported,
+          "SampleCount %u is not supported for format '%s' on this device "
+          "(supported mask 0x%x).",
+          Desc.SampleCount, getFormatName(Desc.Fmt).data(),
+          static_cast<unsigned>(Supported));
+
+    return llvm::Error::success();
+  }
+
   llvm::Expected<std::unique_ptr<offloadtest::Texture>>
   createTexture(std::string Name, const TextureCreateDesc &Desc) override {
     if (auto Err = validateTextureCreateDesc(Desc))
       return Err;
+    if (auto Err = validateVulkanSampleCount(Desc.SampleCount, "SampleCount"))
+      return Err;
+    if (Desc.Backing == MemoryBacking::Sparse)
+      return llvm::createStringError(
+          std::errc::not_supported,
+          "Vulkan backend does not yet support sparse texture backing.");
 
     VkImageCreateInfo ImageInfo = {};
     ImageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -2687,14 +3421,17 @@ public:
     ImageInfo.format = getVulkanFormat(Desc.Fmt);
     ImageInfo.extent = {Desc.Width, Desc.Height, 1};
     ImageInfo.mipLevels = Desc.MipLevels;
-    ImageInfo.arrayLayers = 1;
-    ImageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+    ImageInfo.arrayLayers = Desc.ArraySlices;
+    ImageInfo.samples = getVulkanSampleCount(Desc.SampleCount);
     ImageInfo.tiling = Desc.Location == MemoryLocation::GpuOnly
                            ? VK_IMAGE_TILING_OPTIMAL
                            : VK_IMAGE_TILING_LINEAR;
     ImageInfo.usage = getVulkanImageUsage(Desc.Usage);
     ImageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ImageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    if (auto Err = validateSampleCountSupport(Desc, ImageInfo))
+      return Err;
 
     VkImage Image;
     if (auto Err =
@@ -2738,11 +3475,11 @@ public:
         FullAspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
     }
     const VkImageSubresourceRange FullRange{
-        FullAspectMask,
-        0, /*baseMipLevel*/
-        Desc.MipLevels,
-        0, /*baseArrayLayer*/
-        1, /*layerCount*/
+        /*aspectMask=*/FullAspectMask,
+        /*baseMipLevel=*/0,
+        /*levelCount=*/Desc.MipLevels,
+        /*baseArrayLayer=*/0,
+        /*layerCount=*/Desc.ArraySlices,
     };
 
     VkImageLayout PreferredLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -2783,12 +3520,23 @@ public:
     return Tex;
   }
 
+  llvm::Expected<std::unique_ptr<Sampler>>
+  createSampler(std::string, const SamplerCreateDesc &) override {
+    return llvm::createStringError("createSampler is unimplemented on Vulkan.");
+  }
+
   uint32_t getTextureUploadRowStrideInBytes(
       const TextureCreateDesc &Desc) const override {
     const uint64_t TightRow =
         uint64_t(Desc.Width) * getFormatSizeInBytes(Desc.Fmt);
     return static_cast<uint32_t>(llvm::alignTo(
         TightRow, Props.limits.optimalBufferCopyRowPitchAlignment));
+  }
+
+  TextureUploadLayout
+  getTextureUploadLayout(const TextureCreateDesc &Desc) const override {
+    // copyBufferToTexture consumes a tightly-packed staging buffer.
+    return computeTightTextureUploadLayout(Desc);
   }
 
   const Capabilities &getCapabilities() override {
@@ -2848,6 +3596,28 @@ private:
     const bool HasShaderImageAtomicInt64Ext = isExtensionSupported(
         DeviceExtensions, VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
 #endif
+    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT FeaturesAtomicFloat{};
+    FeaturesAtomicFloat.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+    const bool HasShaderAtomicFloatExt = isExtensionSupported(
+        DeviceExtensions, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
+#ifdef VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME
+    VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR
+        FeaturesFragmentShaderBarycentric{};
+    FeaturesFragmentShaderBarycentric.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR;
+    const bool HasFragmentShaderBarycentricExt = isExtensionSupported(
+        DeviceExtensions, VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+#endif
+
+#ifdef VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR
+        FeaturesFragmentShadingRate{};
+    FeaturesFragmentShadingRate.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR;
+    const bool HasFragmentShadingRateExt = isExtensionSupported(
+        DeviceExtensions, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+#endif
 
     Features.pNext = &Features11;
     if (HasVulkan12)
@@ -2879,6 +3649,23 @@ private:
         Features11.pNext = &FeaturesImageAtomicInt64;
     }
 #endif
+    // pNext order is irrelevant, so splice in at the head.
+    if (HasShaderAtomicFloatExt) {
+      FeaturesAtomicFloat.pNext = Features.pNext;
+      Features.pNext = &FeaturesAtomicFloat;
+    }
+#ifdef VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME
+    if (HasFragmentShaderBarycentricExt) {
+      FeaturesFragmentShaderBarycentric.pNext = Features.pNext;
+      Features.pNext = &FeaturesFragmentShaderBarycentric;
+    }
+#endif
+#ifdef VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME
+    if (HasFragmentShadingRateExt) {
+      FeaturesFragmentShadingRate.pNext = Features.pNext;
+      Features.pNext = &FeaturesFragmentShadingRate;
+    }
+#endif
     vkGetPhysicalDeviceFeatures2(PhysicalDevice, &Features);
 
     Caps.insert(std::make_pair(
@@ -2890,6 +3677,21 @@ private:
         "APIMinorVersion",
         makeCapability<uint32_t>("APIMinorVersion",
                                  VK_API_VERSION_MINOR(Props.apiVersion))));
+
+    const auto SupportsSampledImage = [this](VkFormat Format) {
+      VkFormatProperties FormatProps;
+      vkGetPhysicalDeviceFormatProperties(PhysicalDevice, Format, &FormatProps);
+      return (FormatProps.optimalTilingFeatures &
+              VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+    };
+    Caps.insert(std::make_pair(
+        "R64UintSampledImage",
+        makeCapability<bool>("R64UintSampledImage",
+                             SupportsSampledImage(VK_FORMAT_R64_UINT))));
+    Caps.insert(std::make_pair(
+        "R64SintSampledImage",
+        makeCapability<bool>("R64SintSampledImage",
+                             SupportsSampledImage(VK_FORMAT_R64_SINT))));
 
 #define VULKAN_FLOAT_CONTROLS_FEATURE_BOOL(Name)                               \
   Caps.insert(std::make_pair(                                                  \
@@ -2917,6 +3719,24 @@ private:
       #Name, makeCapability<bool>(#Name, HasShaderImageAtomicInt64Ext &&       \
                                              FeaturesImageAtomicInt64.Name)));
 #endif
+#define VULKAN_EXT_SHADER_ATOMIC_FLOAT_FEATURE_BOOL(Name)                      \
+  Caps.insert(std::make_pair(                                                  \
+      #Name, makeCapability<bool>(#Name, HasShaderAtomicFloatExt &&            \
+                                             FeaturesAtomicFloat.Name)));
+#ifdef VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME
+#define VULKAN_KHR_FRAGMENT_SHADER_BARYCENTRIC_FEATURE_BOOL(Name)              \
+  Caps.insert(std::make_pair(                                                  \
+      #Name, makeCapability<bool>(                                             \
+                 #Name, HasFragmentShaderBarycentricExt &&                     \
+                            FeaturesFragmentShaderBarycentric.Name)));
+#endif
+#ifdef VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME
+#define VULKAN_KHR_FRAGMENT_SHADING_RATE_FEATURE_BOOL(Name)                    \
+  Caps.insert(std::make_pair(                                                  \
+      #Name,                                                                   \
+      makeCapability<bool>(#Name, HasFragmentShadingRateExt &&                 \
+                                      FeaturesFragmentShadingRate.Name)));
+#endif
 #include "VKFeatures.def"
   }
 
@@ -2934,13 +3754,17 @@ public:
 
   llvm::Expected<std::unique_ptr<offloadtest::RenderPass>>
   createRenderPass(const offloadtest::RenderPassDesc &Desc) override {
+    if (auto Err = validateVulkanSampleCount(Desc.SampleCount,
+                                             "RenderPassDesc.SampleCount"))
+      return Err;
+
     llvm::SmallVector<VkAttachmentDescription, 9> Attachments;
     llvm::SmallVector<VkAttachmentReference, 8> ColorRefs;
 
     for (const ColorAttachmentFormatDesc &Color : Desc.ColorAttachments) {
       VkAttachmentDescription AD = {};
       AD.format = getVulkanFormat(Color.Fmt);
-      AD.samples = VK_SAMPLE_COUNT_1_BIT;
+      AD.samples = getVulkanSampleCount(Desc.SampleCount);
       AD.loadOp = getVkLoadOp(Color.Load);
       AD.storeOp = getVkStoreOp(Color.Store);
       AD.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -2969,7 +3793,7 @@ public:
       const auto &DS = *Desc.DepthStencil;
       VkAttachmentDescription AD = {};
       AD.format = getVulkanFormat(DS.Fmt);
-      AD.samples = VK_SAMPLE_COUNT_1_BIT;
+      AD.samples = getVulkanSampleCount(Desc.SampleCount);
       AD.loadOp = getVkLoadOp(DS.DepthLoad);
       AD.storeOp = getVkStoreOp(DS.DepthStore);
       AD.stencilLoadOp = getVkLoadOp(DS.StencilLoad);
@@ -3262,14 +4086,17 @@ public:
     ImageCreateInfo.imageType = getVKImageType(R.Kind);
     ImageCreateInfo.format = getVKFormat(B.Format, B.Channels);
     ImageCreateInfo.mipLevels = B.OutputProps.MipLevels;
-    ImageCreateInfo.arrayLayers = 1;
+    ImageCreateInfo.arrayLayers = R.getTextureArraySlices();
+    if (R.isTextureCube())
+      ImageCreateInfo.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     ImageCreateInfo.samples = VK_SAMPLE_COUNT_1_BIT;
     ImageCreateInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
     ImageCreateInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     // Set initial layout of the image to undefined
     ImageCreateInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     ImageCreateInfo.extent = {static_cast<uint32_t>(B.OutputProps.Width),
-                              static_cast<uint32_t>(B.OutputProps.Height), 1};
+                              static_cast<uint32_t>(B.OutputProps.Height),
+                              static_cast<uint32_t>(B.OutputProps.Depth)};
     if (UsageOverride == 0) {
       ImageCreateInfo.usage =
           VK_IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -3309,7 +4136,7 @@ public:
   llvm::Expected<ResourceRef> createSampler(Resource &R, BufferRef &Host) {
     VkSamplerCreateInfo SamplerInfo = {};
     SamplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-    const Sampler &S = *R.SamplerPtr;
+    const YAMLSampler &S = *R.SamplerPtr;
     SamplerInfo.magFilter = getVKFilter(S.MagFilter);
     SamplerInfo.minFilter = getVKFilter(S.MinFilter);
     SamplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
@@ -3336,11 +4163,9 @@ public:
     return ResourceRef(Host, ImageRef{0, Sampler, 0});
   }
 
-  llvm::Expected<std::unique_ptr<AccelerationStructure>> createAS(Resource &R) {
-    assert(R.TLASPtr && "AS resource must be resolved to a TLAS");
-    assert(R.getArraySize() == 1 && "AS arrays not yet supported");
-    auto SizesOrErr =
-        getTLASBuildSizes(static_cast<uint32_t>(R.TLASPtr->Instances.size()));
+  llvm::Expected<std::unique_ptr<AccelerationStructure>>
+  createAS(uint32_t InstanceCount) {
+    auto SizesOrErr = getTLASBuildSizes(InstanceCount);
     if (!SizesOrErr)
       return SizesOrErr.takeError();
     return createTLAS(*SizesOrErr);
@@ -3431,11 +4256,20 @@ public:
           "No render target bound for graphics pipeline.");
     const CPUBuffer &RTBuf = *P.Bindings.RTargetBufferPtr;
 
-    auto TexOrErr = offloadtest::createRenderTargetFromCPUBuffer(*this, RTBuf);
+    auto TexOrErr = offloadtest::createRenderTargetFromCPUBuffer(
+        *this, RTBuf, P.Bindings.SampleCount);
     if (!TexOrErr)
       return TexOrErr.takeError();
 
     IS.RenderTarget = std::move(*TexOrErr);
+
+    if (P.Bindings.SampleCount > 1) {
+      auto ResolveOrErr =
+          offloadtest::createRenderTargetFromCPUBuffer(*this, RTBuf);
+      if (!ResolveOrErr)
+        return ResolveOrErr.takeError();
+      IS.ResolveTarget = std::move(*ResolveOrErr);
+    }
 
     // Create a host-visible staging buffer for readback.
     BufferCreateDesc BufDesc = {};
@@ -3452,7 +4286,8 @@ public:
   llvm::Error createDepthStencil(Pipeline &P, InvocationState &IS) {
     auto TexOrErr = offloadtest::createDefaultDepthStencilTarget(
         *this, P.Bindings.RTargetBufferPtr->OutputProps.Width,
-        P.Bindings.RTargetBufferPtr->OutputProps.Height);
+        P.Bindings.RTargetBufferPtr->OutputProps.Height, P.Bindings.SampleCount,
+        static_cast<uint8_t>(P.Stencil ? P.Stencil->ClearValue : 0));
     if (!TexOrErr)
       return TexOrErr.takeError();
     IS.DepthStencil = std::move(*TexOrErr);
@@ -3463,15 +4298,23 @@ public:
     for (auto &D : P.Sets) {
       for (auto &R : D.Resources) {
         if (R.isAccelerationStructure()) {
-          auto ASOrErr = createAS(R);
-          if (!ASOrErr)
-            return ASOrErr.takeError();
-          auto *VkAS = llvm::cast<VulkanAccelerationStructure>(ASOrErr->get());
+          assert(R.TLASPtr && "AS resource must be resolved to a TLAS");
+          const TLASDesc &TD = *R.TLASPtr;
           ResourceBundle Bundle{getDescriptorType(R.Kind), 0, nullptr};
-          Bundle.ResourceRefs.push_back(ResourceRef{VkAS});
+          llvm::SmallVector<std::unique_ptr<AccelerationStructure>> Handles;
+          Handles.reserve(TD.ArraySize);
+          for (uint32_t Elt = 0; Elt < TD.ArraySize; ++Elt) {
+            auto ASOrErr =
+                createAS(static_cast<uint32_t>(TD.Instances[Elt].size()));
+            if (!ASOrErr)
+              return ASOrErr.takeError();
+            auto *VkAS =
+                llvm::cast<VulkanAccelerationStructure>(ASOrErr->get());
+            Bundle.ResourceRefs.push_back(ResourceRef{VkAS});
+            Handles.push_back(std::move(*ASOrErr));
+          }
           IS.Resources.push_back(std::move(Bundle));
-          auto Inserted =
-              IS.TLASes.try_emplace(R.TLASPtr->Name, std::move(*ASOrErr));
+          auto Inserted = IS.TLASes.try_emplace(TD.Name, std::move(Handles));
           assert(Inserted.second && "TLAS bound to multiple resources NYI");
           (void)Inserted;
           continue;
@@ -3527,6 +4370,9 @@ public:
     uint32_t ASDescriptorCount = 0;
     for (const auto &S : P.Sets) {
       for (const auto &R : S.Resources) {
+        // Heap-indexed resources are accounted for by the heap sizes below.
+        if (R.HeapIndex)
+          continue;
         if (R.isAccelerationStructure()) {
           ASDescriptorCount += R.getArraySize();
           continue;
@@ -3537,6 +4383,15 @@ public:
               R.getArraySize();
       }
     }
+    const DescriptorHeapLayout &HL = IS.HeapLayout;
+    if (HL.hasResourceHeap() && !HL.needsMutableDescriptorType())
+      DescriptorCounts[HL.getResourceHeapDescriptorType()] +=
+          HL.ResourceHeapSize;
+    if (HL.hasSamplerHeap())
+      DescriptorCounts[VK_DESCRIPTOR_TYPE_SAMPLER] += HL.SamplerHeapSize;
+    if (HL.hasCounterHeap())
+      DescriptorCounts[VK_DESCRIPTOR_TYPE_STORAGE_BUFFER] += HL.CounterHeapSize;
+
     llvm::SmallVector<VkDescriptorPoolSize> PoolSizes;
     for (const VkDescriptorType Type : DescriptorTypes) {
       if (DescriptorCounts[Type] > 0) {
@@ -3555,12 +4410,32 @@ public:
           {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, ASDescriptorCount});
     }
 
+    llvm::SmallVector<VkMutableDescriptorTypeListEXT, 8> MutableLists;
+    VkMutableDescriptorTypeCreateInfoEXT MutableCI = {};
+    if (HL.needsMutableDescriptorType()) {
+      llvm::outs() << "Descriptors: { type = MUTABLE_EXT"
+                   << ", count = " << HL.ResourceHeapSize << " }\n";
+      PoolSizes.push_back(
+          {VK_DESCRIPTOR_TYPE_MUTABLE_EXT, HL.ResourceHeapSize});
+      MutableLists.assign(PoolSizes.size(), VkMutableDescriptorTypeListEXT{});
+      MutableLists.back().descriptorTypeCount =
+          static_cast<uint32_t>(HL.ResourceHeapTypes.size());
+      MutableLists.back().pDescriptorTypes = HL.ResourceHeapTypes.data();
+      MutableCI.sType =
+          VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT;
+      MutableCI.mutableDescriptorTypeListCount =
+          static_cast<uint32_t>(MutableLists.size());
+      MutableCI.pMutableDescriptorTypeLists = MutableLists.data();
+    }
+
     if (P.Sets.size() > 0) {
       VkDescriptorPoolCreateInfo PoolCreateInfo = {};
       PoolCreateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
       PoolCreateInfo.poolSizeCount = PoolSizes.size();
       PoolCreateInfo.pPoolSizes = PoolSizes.data();
       PoolCreateInfo.maxSets = P.Sets.size();
+      if (HL.needsMutableDescriptorType())
+        PoolCreateInfo.pNext = &MutableCI;
       if (auto Err = VK::toError(vkCreateDescriptorPool(Device, &PoolCreateInfo,
                                                         nullptr, &IS.Pool),
                                  "Failed to create descriptor pool."))
@@ -3645,14 +4520,20 @@ public:
       for (uint32_t RIdx = 0; RIdx < P.Sets[SetIdx].Resources.size();
            ++RIdx, ++OverallResIdx) {
         const Resource &R = P.Sets[SetIdx].Resources[RIdx];
-        if (VulkanAccelerationStructure *VkAS =
-                IS.Resources[OverallResIdx].ResourceRefs[0].AS) {
+        if (R.isAccelerationStructure()) {
+          assert(!R.HeapIndex && "AS heap indexing is rejected earlier");
+          const auto &Refs = IS.Resources[OverallResIdx].ResourceRefs;
+          assert(Refs.size() == R.getArraySize() &&
+                 "AS bundle must hold one ResourceRef per array element");
           const size_t HandleStart = ASHandles.size();
-          ASHandles.push_back(VkAS->AccelStruct);
+          for (const auto &Ref : Refs) {
+            assert(Ref.AS && "AS ResourceRef missing AS handle");
+            ASHandles.push_back(Ref.AS->AccelStruct);
+          }
           VkWriteDescriptorSetAccelerationStructureKHR ASWrite = {};
           ASWrite.sType =
               VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
-          ASWrite.accelerationStructureCount = 1;
+          ASWrite.accelerationStructureCount = R.getArraySize();
           ASWrite.pAccelerationStructures = &ASHandles[HandleStart];
           ASInfos.push_back(ASWrite);
 
@@ -3661,10 +4542,11 @@ public:
           WDS.pNext = &ASInfos.back();
           WDS.dstSet = IS.DescriptorSets[SetIdx];
           WDS.dstBinding = R.VKBinding->Binding;
-          WDS.descriptorCount = 1;
+          WDS.descriptorCount = R.getArraySize();
           WDS.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
           llvm::outs() << "Updating AS Descriptor [" << OverallResIdx << "] { "
-                       << SetIdx << ", " << RIdx << " }\n";
+                       << SetIdx << ", " << RIdx
+                       << " } count = " << R.getArraySize() << "\n";
           WriteDescriptors.push_back(WDS);
           continue;
         }
@@ -3692,7 +4574,8 @@ public:
                   : VK_IMAGE_ASPECT_COLOR_BIT;
           ViewCreateInfo.subresourceRange.baseMipLevel = 0;
           ViewCreateInfo.subresourceRange.baseArrayLayer = 0;
-          ViewCreateInfo.subresourceRange.layerCount = 1;
+          ViewCreateInfo.subresourceRange.layerCount =
+              R.getTextureArraySlices();
           ViewCreateInfo.subresourceRange.levelCount =
               R.BufferPtr->OutputProps.MipLevels;
           IndexOfFirstBufferDataInArray = ImageInfos.size();
@@ -3737,8 +4620,18 @@ public:
 
         VkWriteDescriptorSet WDS = {};
         WDS.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        WDS.dstSet = IS.DescriptorSets[SetIdx];
-        WDS.dstBinding = R.VKBinding->Binding;
+        if (R.HeapIndex) {
+          // The heaps live in set 0 regardless of which set declared the
+          // resource; the heap index selects the slot within the binding.
+          assert(!IS.DescriptorSets.empty());
+          WDS.dstSet = IS.DescriptorSets[0];
+          WDS.dstBinding = R.isSampler() ? IS.HeapLayout.SamplerHeapBinding
+                                         : IS.HeapLayout.ResourceHeapBinding;
+          WDS.dstArrayElement = *R.HeapIndex;
+        } else {
+          WDS.dstSet = IS.DescriptorSets[SetIdx];
+          WDS.dstBinding = R.VKBinding->Binding;
+        }
         WDS.descriptorCount = R.getArraySize();
         WDS.descriptorType = getDescriptorType(R.Kind);
         if (R.isTexture() || R.isSampler())
@@ -3761,8 +4654,16 @@ public:
 
           VkWriteDescriptorSet CounterWDS = {};
           CounterWDS.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-          CounterWDS.dstSet = IS.DescriptorSets[SetIdx];
-          CounterWDS.dstBinding = *R.VKBinding->CounterBinding;
+          if (R.HeapIndex) {
+            // A heap-indexed counter sits at its resource's heap index in the
+            // counter heap.
+            CounterWDS.dstSet = IS.DescriptorSets[0];
+            CounterWDS.dstBinding = IS.HeapLayout.CounterHeapBinding;
+            CounterWDS.dstArrayElement = *R.HeapIndex;
+          } else {
+            CounterWDS.dstSet = IS.DescriptorSets[SetIdx];
+            CounterWDS.dstBinding = *R.VKBinding->CounterBinding;
+          }
           CounterWDS.descriptorCount = R.getArraySize();
           CounterWDS.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
           CounterWDS.pBufferInfo = &BufferInfos[IndexOfFirstBufferDataInArray];
@@ -3922,36 +4823,9 @@ public:
       return;
     if (R.isImage()) {
       const offloadtest::CPUBuffer &B = *R.BufferPtr;
-      llvm::SmallVector<VkBufferImageCopy> Regions;
-      uint64_t CurrentOffset = 0;
-      for (int I = 0; I < B.OutputProps.MipLevels; ++I) {
-        VkBufferImageCopy Region = {};
-        Region.imageSubresource.aspectMask = B.Format == DataFormat::Depth32
-                                                 ? VK_IMAGE_ASPECT_DEPTH_BIT
-                                                 : VK_IMAGE_ASPECT_COLOR_BIT;
-        Region.imageSubresource.mipLevel = I;
-        Region.imageSubresource.baseArrayLayer = 0;
-        Region.imageSubresource.layerCount = 1;
-        Region.imageExtent.width =
-            std::max(1u, static_cast<uint32_t>(B.OutputProps.Width) >> I);
-        Region.imageExtent.height =
-            std::max(1u, static_cast<uint32_t>(B.OutputProps.Height) >> I);
-        Region.imageExtent.depth =
-            std::max(1u, static_cast<uint32_t>(B.OutputProps.Depth) >> I);
-        Region.bufferOffset = CurrentOffset;
-        Regions.push_back(Region);
-        CurrentOffset += static_cast<uint64_t>(Region.imageExtent.width) *
-                         Region.imageExtent.height * Region.imageExtent.depth *
-                         B.getElementSize();
-      }
-
-      VkImageSubresourceRange SubRange = {};
-      SubRange.aspectMask = B.Format == DataFormat::Depth32
-                                ? VK_IMAGE_ASPECT_DEPTH_BIT
-                                : VK_IMAGE_ASPECT_COLOR_BIT;
-      SubRange.baseMipLevel = 0;
-      SubRange.levelCount = B.OutputProps.MipLevels;
-      SubRange.layerCount = 1;
+      const llvm::SmallVector<VkBufferImageCopy> Regions =
+          getTextureCopyRegions(B);
+      const VkImageSubresourceRange SubRange = getVKFullSubresourceRange(B);
 
       VkImageMemoryBarrier ImageBarrier = {};
       ImageBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -4002,6 +4876,46 @@ public:
                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr,
                            1, &Barrier, 0, nullptr);
     }
+  }
+
+  // The legacy executeProgram path records raw barriers rather than using
+  // ComputeEncoder's barrier tracking.
+  void resolveMultisampledTexture(VkCommandBuffer CmdBuffer,
+                                  const VulkanTexture &Src,
+                                  const VulkanTexture &Dst,
+                                  VkImageLayout SrcOldLayout,
+                                  VkAccessFlags SrcAccessMask,
+                                  VkPipelineStageFlags SrcStageMask) {
+    VkImageMemoryBarrier Barriers[2] = {};
+    Barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    Barriers[0].subresourceRange = Src.FullRange;
+    Barriers[0].srcAccessMask = SrcAccessMask;
+    Barriers[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    Barriers[0].oldLayout = SrcOldLayout;
+    Barriers[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    Barriers[0].image = Src.Image;
+
+    // The new resolve target has no contents to preserve.
+    Barriers[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    Barriers[1].subresourceRange = Dst.FullRange;
+    Barriers[1].srcAccessMask = 0;
+    Barriers[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    Barriers[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    Barriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    Barriers[1].image = Dst.Image;
+
+    vkCmdPipelineBarrier(CmdBuffer, SrcStageMask,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 2, Barriers);
+
+    VkImageResolve Region = {};
+    Region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    Region.srcSubresource.layerCount = 1;
+    Region.dstSubresource = Region.srcSubresource;
+    Region.extent = {Src.Desc.Width, Src.Desc.Height, 1};
+    vkCmdResolveImage(CmdBuffer, Src.Image,
+                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, Dst.Image,
+                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &Region);
   }
 
   // Record commands to copy a texture into a readback buffer.
@@ -4068,19 +4982,13 @@ public:
       return;
     if (R.isImage()) {
       const offloadtest::CPUBuffer &B = *R.BufferPtr;
-      VkImageSubresourceRange SubRange = {};
-      SubRange.aspectMask = B.Format == DataFormat::Depth32
-                                ? VK_IMAGE_ASPECT_DEPTH_BIT
-                                : VK_IMAGE_ASPECT_COLOR_BIT;
-      SubRange.baseMipLevel = 0;
-      SubRange.levelCount = B.OutputProps.MipLevels;
-      SubRange.layerCount = 1;
+      const VkImageSubresourceRange SubRange = getVKFullSubresourceRange(B);
 
       VkImageMemoryBarrier ImageBarrier = {};
       ImageBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
 
       ImageBarrier.subresourceRange = SubRange;
-      ImageBarrier.srcAccessMask = 0;
+      ImageBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
       ImageBarrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
       ImageBarrier.oldLayout = R.ImageLayout;
       ImageBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -4094,28 +5002,8 @@ public:
                              nullptr, 1, &ImageBarrier);
       }
 
-      llvm::SmallVector<VkBufferImageCopy> Regions;
-      uint64_t CurrentOffset = 0;
-      for (int I = 0; I < B.OutputProps.MipLevels; ++I) {
-        VkBufferImageCopy Region = {};
-        Region.imageSubresource.aspectMask = B.Format == DataFormat::Depth32
-                                                 ? VK_IMAGE_ASPECT_DEPTH_BIT
-                                                 : VK_IMAGE_ASPECT_COLOR_BIT;
-        Region.imageSubresource.mipLevel = I;
-        Region.imageSubresource.baseArrayLayer = 0;
-        Region.imageSubresource.layerCount = 1;
-        Region.imageExtent.width =
-            std::max(1u, static_cast<uint32_t>(B.OutputProps.Width) >> I);
-        Region.imageExtent.height =
-            std::max(1u, static_cast<uint32_t>(B.OutputProps.Height) >> I);
-        Region.imageExtent.depth =
-            std::max(1u, static_cast<uint32_t>(B.OutputProps.Depth) >> I);
-        Region.bufferOffset = CurrentOffset;
-        Regions.push_back(Region);
-        CurrentOffset += static_cast<uint64_t>(Region.imageExtent.width) *
-                         Region.imageExtent.height * Region.imageExtent.depth *
-                         B.getElementSize();
-      }
+      const llvm::SmallVector<VkBufferImageCopy> Regions =
+          getTextureCopyRegions(B);
 
       for (auto &ResRef : R.ResourceRefs)
         vkCmdCopyImageToBuffer(IS.CB->CmdBuffer, ResRef.Image.Image,
@@ -4247,17 +5135,13 @@ public:
         return EncOrErr.takeError();
       auto &Encoder = *EncOrErr.get();
 
-      Viewport VP;
-      VP.Width =
-          static_cast<float>(P.Bindings.RTargetBufferPtr->OutputProps.Width);
-      VP.Height =
-          static_cast<float>(P.Bindings.RTargetBufferPtr->OutputProps.Height);
-      Encoder.setViewport(VP);
-
-      ScissorRect Scissor;
-      Scissor.Width = static_cast<uint32_t>(VP.Width);
-      Scissor.Height = static_cast<uint32_t>(VP.Height);
-      Encoder.setScissor(Scissor);
+      const llvm::SmallVector<Viewport> Viewports = P.Bindings.getViewports();
+      const llvm::SmallVector<ScissorRect> Scissors = P.Bindings.getScissors();
+      const uint32_t ViewportCount = P.Bindings.getViewportCount();
+      assert(Viewports.size() == ViewportCount);
+      assert(Scissors.size() == ViewportCount);
+      Encoder.setViewports(Viewports);
+      Encoder.setScissors(Scissors);
 
       if (P.isTraditionalRaster()) {
         if (IS.VB)
@@ -4277,12 +5161,26 @@ public:
       }
       Encoder.endEncoding();
 
-      copyTextureToReadback(IS.CB->CmdBuffer,
-                            llvm::cast<VulkanTexture>(*IS.RenderTarget),
-                            llvm::cast<VulkanBuffer>(*IS.RTReadback),
-                            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+      if (IS.ResolveTarget) {
+        resolveMultisampledTexture(
+            IS.CB->CmdBuffer, llvm::cast<VulkanTexture>(*IS.RenderTarget),
+            llvm::cast<VulkanTexture>(*IS.ResolveTarget),
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        copyTextureToReadback(
+            IS.CB->CmdBuffer, llvm::cast<VulkanTexture>(*IS.ResolveTarget),
+            llvm::cast<VulkanBuffer>(*IS.RTReadback),
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT);
+      } else {
+        copyTextureToReadback(IS.CB->CmdBuffer,
+                              llvm::cast<VulkanTexture>(*IS.RenderTarget),
+                              llvm::cast<VulkanBuffer>(*IS.RTReadback),
+                              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+      }
     }
 
     for (auto &R : IS.Resources)
@@ -4433,24 +5331,35 @@ public:
     for (auto &S : P.Sets) {
       DescriptorSetLayoutDesc Layout;
       for (auto &R : S.Resources) {
-        if (!R.VKBinding)
-          return llvm::createStringError(std::errc::invalid_argument,
-                                         "No VulkanBinding provided for '%s'",
-                                         R.Name.c_str());
+        if (R.HeapIndex) {
+          if (R.isAccelerationStructure())
+            return llvm::createStringError(
+                std::errc::invalid_argument,
+                "Direct heap indexing of acceleration structures is not "
+                "supported ('%s')",
+                R.Name.c_str());
+        } else {
+          if (!R.VKBinding)
+            return llvm::createStringError(std::errc::invalid_argument,
+                                           "No VulkanBinding provided for '%s'",
+                                           R.Name.c_str());
+          if (R.HasCounter && !R.VKBinding->CounterBinding)
+            return llvm::createStringError(
+                std::errc::invalid_argument,
+                "No CounterBinding provided for resource '%s' with a counter",
+                R.Name.c_str());
+          assert(R.DXBinding &&
+                 "DXBinding must not be null when HeapIndex is not set.");
+        }
 
         ResourceBindingDesc ResourceBinding = {};
         ResourceBinding.Kind = R.Kind;
-        ResourceBinding.DXBinding.Register = R.DXBinding.Register;
-        ResourceBinding.DXBinding.Space = R.DXBinding.Space;
+        ResourceBinding.DXBinding = R.DXBinding;
         ResourceBinding.VKBinding = R.VKBinding;
+        ResourceBinding.HeapIndex = R.HeapIndex;
+        ResourceBinding.HasCounter = R.HasCounter;
         ResourceBinding.DescriptorCount = R.getArraySize();
         Layout.ResourceBindings.push_back(ResourceBinding);
-
-        if (R.HasCounter && !R.VKBinding->CounterBinding)
-          return llvm::createStringError(
-              std::errc::invalid_argument,
-              "No CounterBinding provided for resource '%s' with a counter",
-              R.Name.c_str());
       }
       BindingsDesc.DescriptorSetDescs.push_back(Layout);
     }
@@ -4459,6 +5368,22 @@ public:
       Range.OffsetInBytes = 0;
       Range.SizeInBytes = PCB.size();
       BindingsDesc.PushConstantRanges.push_back(Range);
+    }
+
+    State.HeapLayout = computeDescriptorHeapLayout(BindingsDesc);
+    if (!State.HeapLayout.empty()) {
+      if (!HasDescriptorIndexing)
+        return llvm::createStringError(
+            std::errc::not_supported,
+            "Directly indexed resources require the runtimeDescriptorArray and "
+            "descriptorBindingPartiallyBound features of Vulkan 1.2.");
+      if (State.HeapLayout.needsMutableDescriptorType() &&
+          !HasMutableDescriptorType)
+        return llvm::createStringError(
+            std::errc::not_supported,
+            "Reading more than one resource type from ResourceDescriptorHeap "
+            "requires the %s extension.",
+            VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME);
     }
 
     if (P.isCompute()) {
@@ -4494,10 +5419,13 @@ public:
       DSAttachment.Fmt = State.DepthStencil->getDesc().Fmt;
       DSAttachment.DepthLoad = LoadAction::Clear;
       DSAttachment.DepthStore = StoreAction::Store;
-      DSAttachment.StencilLoad = LoadAction::DontCare;
+      DSAttachment.StencilLoad = P.Stencil && P.Stencil->Enabled
+                                     ? LoadAction::Clear
+                                     : LoadAction::DontCare;
       DSAttachment.StencilStore = StoreAction::DontCare;
 
       RenderPassDesc PassDesc;
+      PassDesc.SampleCount = P.Bindings.SampleCount;
       PassDesc.ColorAttachments.push_back(ColorAttachment);
       PassDesc.DepthStencil = DSAttachment;
 
@@ -4510,8 +5438,12 @@ public:
       if (P.isTraditionalRaster()) {
         TraditionalRasterPipelineCreateDesc PipelineDesc = {};
         PipelineDesc.Topology = P.Bindings.Topology;
+        PipelineDesc.ShadingRate = P.ShadingRate;
+        PipelineDesc.Stencil = P.Stencil.value_or(StencilState{});
         PipelineDesc.PatchControlPoints = P.Bindings.PatchControlPoints;
         PipelineDesc.DSFormat = Format::D32FloatS8Uint;
+        PipelineDesc.ViewportCount = P.Bindings.getViewportCount();
+        PipelineDesc.SampleCount = P.Bindings.SampleCount;
         for (auto &Shader : P.Shaders) {
           ShaderContainer SC = {};
           SC.EntryPoint = Shader.Entry;
@@ -4548,7 +5480,11 @@ public:
       } else if (P.isMeshShaderRaster()) {
         MeshShaderRasterPipelineCreateDesc PipelineDesc = {};
         PipelineDesc.Topology = P.Bindings.Topology;
+        PipelineDesc.ShadingRate = P.ShadingRate;
+        PipelineDesc.Stencil = P.Stencil.value_or(StencilState{});
         PipelineDesc.DSFormat = Format::D32FloatS8Uint;
+        PipelineDesc.ViewportCount = P.Bindings.getViewportCount();
+        PipelineDesc.SampleCount = P.Bindings.SampleCount;
         for (auto &Shader : P.Shaders) {
           ShaderContainer SC = {};
           SC.EntryPoint = Shader.Entry;
@@ -4662,28 +5598,14 @@ VulkanCommandBuffer::createRenderEncoder(
         "RenderPassBeginDesc is missing its RenderPass.");
   auto &VKPass = llvm::cast<VulkanRenderPass>(*Desc.Pass);
   const offloadtest::RenderPassDesc &PassDesc = VKPass.Desc;
-  if (Desc.ColorAttachments.size() != PassDesc.ColorAttachments.size())
-    return llvm::createStringError(
-        std::errc::invalid_argument,
-        "RenderPassBeginDesc color attachment count does not match its "
-        "RenderPass.");
-  if (PassDesc.DepthStencil.has_value() != (Desc.DepthStencil != nullptr))
-    return llvm::createStringError(std::errc::invalid_argument,
-                                   "RenderPassBeginDesc depth-stencil "
-                                   "presence does not match its RenderPass.");
-
   uint32_t Width = 0, Height = 0;
-  if (auto Err = findAndValidateRenderPassTextureSize(Desc, &Width, &Height))
+  if (auto Err = validateRenderPassBeginDesc(PassDesc, Desc, &Width, &Height))
     return Err;
 
   llvm::SmallVector<VkImageView, 9> Views;
   llvm::SmallVector<VkClearValue, 9> ClearValues;
 
   for (size_t I = 0; I < Desc.ColorAttachments.size(); ++I) {
-    if (!Desc.ColorAttachments[I])
-      return llvm::createStringError(
-          std::errc::invalid_argument,
-          "RenderPassBeginDesc has a null color attachment texture.");
     auto &Tex = llvm::cast<VulkanTexture>(*Desc.ColorAttachments[I]);
     if (Tex.View == VK_NULL_HANDLE)
       return llvm::createStringError(

@@ -1,0 +1,223 @@
+#--- vertex.hlsl
+struct VSInput {
+  float3 Pos : POSITION;
+};
+
+struct VSOutput {
+  float4 Pos : SV_POSITION;
+};
+
+VSOutput mainVS(VSInput input) {
+  VSOutput output;
+  output.Pos = float4(input.Pos, 1.0f);
+  return output;
+}
+
+#--- pixel.hlsl
+[[vk::binding(0, 0)]] Texture2D<float4> Tex2D : register(t0);
+[[vk::binding(1, 0)]] SamplerState Samp : register(s0);
+[[vk::binding(2, 0)]] RWBuffer<float> Out : register(u0);
+[[vk::binding(3, 0)]] TextureCube<float4> TexCube : register(t1); // 4x4 faces, 3 mips
+[[vk::binding(4, 0)]] Texture1D<float4> Tex1D : register(t2);
+[[vk::binding(5, 0)]] Texture3D<float4> Tex3D : register(t3);
+
+float4 mainPS(float4 Pos : SV_POSITION) : SV_Target {
+  // Use SV_Position (pixel coordinates) to simulate the grid logic.
+  // Input position is [-1, 1], mapped to viewport 2x2.
+  // Pixel centers will be at (0.5, 0.5), (1.5, 0.5), etc.
+  
+  uint2 GTid = (uint2)Pos.xy;
+
+  // Case 1: Derivative = 0.5. Texture Size = 4.
+  // LOD = log2(0.5 * 4) = 1.0
+  float2 uv0 = 0.25 + float2(GTid.xy) * 0.5;
+  
+  // Case 2: Derivative = 2.0. Texture Size = 4.
+  // LOD = log2(2.0 * 4) = 3.0.
+  // Note: Since the texture has 3 mip levels (0, 1, 2), 
+  // the clamped LOD will be 2.0.
+  float2 uv1 = 0.25 + float2(GTid.xy) * 2.0;
+
+  float lod0 = Tex2D.CalculateLevelOfDetail(Samp, uv0);
+  float lod1 = Tex2D.CalculateLevelOfDetail(Samp, uv1);
+  float lod2 = Tex2D.CalculateLevelOfDetailUnclamped(Samp, uv0);
+  float lod3 = Tex2D.CalculateLevelOfDetailUnclamped(Samp, uv1);
+
+  // TextureCube::CalculateLevelOfDetail takes a float3 direction. The direction
+  // is projected onto the cube face that the major axis selects, and only then
+  // is the derivative taken. Every pixel of the 2x2 quad must therefore land on
+  // the same face: when a quad straddles two faces the derivative has no
+  // defined meaning. Both directions below keep |x| larger than |y| and |z| for
+  // all four pixels, so all four stay on the +X face.
+  //   - CubeFlat has a negligible derivative, which cannot minify, so the
+  //     clamped LOD is 0.
+  //   - CubeSteep slides z from +0.5 to -0.5 across the quad, which moves the
+  //     face coordinate u from 0.25 to 0.75. That is half of the 4-texel face
+  //     per pixel, so LOD = log2(0.5 * 4) = 1.
+  // Clamping to MipLevels-1 is already covered by the lod1/lod3 pair above, so
+  // there is no need to saturate a cube LOD here. A cube cannot do it portably
+  // anyway: the face coordinate spans [0, 1], so a single-face derivative
+  // cannot exceed one face width.
+  float3 CubeFlat = float3(1, 0, 0) + float3(float2(GTid.xy) * 0.00001, 0);
+  float3 CubeSteep = float3(1, 0, 0.5 - float(GTid.x));
+
+  float lod4 = TexCube.CalculateLevelOfDetail(Samp, CubeFlat);
+  float lod5 = TexCube.CalculateLevelOfDetail(Samp, CubeSteep);
+
+  // Texture1D::CalculateLevelOfDetail
+  float u0 = 0.25 + float(GTid.x) * 0.5;
+  float u1 = 0.25 + float(GTid.x) * 2.0;
+  float lod6 = Tex1D.CalculateLevelOfDetail(Samp, u0);
+  float lod7 = Tex1D.CalculateLevelOfDetail(Samp, u1);
+  float lod8 = Tex1D.CalculateLevelOfDetailUnclamped(Samp, u0);
+  float lod9 = Tex1D.CalculateLevelOfDetailUnclamped(Samp, u1);
+
+  // Texture3D::CalculateLevelOfDetail. Vary only z so the depth gradient drives the LOD.
+  float3 uvw0 = float3(0.25, 0.25, 0.25 + float(GTid.x) * 0.5);
+  float3 uvw1 = float3(0.25, 0.25, 0.25 + float(GTid.y) * 2.0);
+  float lod10 = Tex3D.CalculateLevelOfDetail(Samp, uvw0);
+  float lod11 = Tex3D.CalculateLevelOfDetail(Samp, uvw1);
+  float lod12 = Tex3D.CalculateLevelOfDetailUnclamped(Samp, uvw0);
+  float lod13 = Tex3D.CalculateLevelOfDetailUnclamped(Samp, uvw1);
+
+  if (all(GTid.xy == 0)) {
+    Out[0] = lod0;
+    Out[1] = lod1;
+    Out[2] = lod2;
+    Out[3] = lod3;
+    Out[4] = lod4;
+    Out[5] = lod5;
+    Out[6] = lod6;
+    Out[7] = lod7;
+    Out[8] = lod8;
+    Out[9] = lod9;
+    Out[10] = lod10;
+    Out[11] = lod11;
+    Out[12] = lod12;
+    Out[13] = lod13;
+  }
+  return float4(0, 0, 0, 0);
+}
+
+//--- pipeline.yaml
+---
+Shaders:
+  - Stage: Vertex
+    Entry: mainVS
+  - Stage: Pixel
+    Entry: mainPS
+
+Buffers:
+  - Name: Tex2D
+    Format: Float32
+    Channels: 4
+    OutputProps: { Width: 4, Height: 4, Depth: 1, MipLevels: 3 }
+    FillSize: 336 # (16+4+1)*16
+
+  # Six 4x4 faces with 3 mips: (16+4+1) * 6 texels of float4.
+  - Name: TexCube
+    Format: Float32
+    Channels: 4
+    OutputProps: { Width: 4, Height: 4, Depth: 1, MipLevels: 3, ArraySlices: 6 }
+    FillSize: 2016 # 21 * 6 * 16
+
+  - Name: Tex1D
+    Format: Float32
+    Channels: 4
+    OutputProps: { Width: 4, Height: 1, Depth: 1, MipLevels: 3 }
+    FillSize: 112 # (4 + 2 + 1) * 16
+
+  - Name: Tex3D
+    Format: Float32
+    Channels: 4
+    OutputProps: { Width: 2, Height: 2, Depth: 4, MipLevels: 3 }
+    FillSize: 304 # (16 + 2 + 1) * 16
+
+  - Name: Out
+    Format: Float32
+    Channels: 1
+    FillSize: 56 # 14 * sizeof(float)
+
+  - Name: Expected
+    Format: Float32
+    Channels: 1
+    Data: [ 1.0, 2.0, 1.0, 3.0,   # Texture2D: clamped, clamped, unclamped x2
+            0.0,                  # TextureCube: no minification -> LOD 0
+            1.0,                  # TextureCube: half a 4-texel face -> LOD 1
+            1.0, 2.0, 1.0, 3.0,   # Texture1D: clamped, clamped, unclamped x2
+            1.0, 2.0, 1.0, 3.0 ]  # Texture3D: clamped, clamped, unclamped x2
+
+  - Name: RT
+    Format: Float32
+    Channels: 4
+    FillSize: 64
+    OutputProps: { Width: 2, Height: 2, Depth: 1 }
+
+  - Name: VB
+    Format: Float32
+    Channels: 3
+    Data: [-1.0, -1.0, 0.0,
+            3.0, -1.0, 0.0,
+           -1.0,  3.0, 0.0]
+
+Bindings:
+  VertexBuffer: VB
+  VertexAttributes:
+    - Format: Float32
+      Channels: 3
+      Offset: 0
+      Name: POSITION
+  RenderTarget: RT
+
+Samplers:
+  - Name: Samp
+    MinFilter: Linear
+    MagFilter: Linear
+    Address: Clamp
+
+DescriptorSets:
+  - Resources:
+    - Name: Tex2D
+      Kind: Texture2D
+      DirectXBinding: { Register: 0, Space: 0 }
+      VulkanBinding: { Binding: 0 }
+    - Name: Samp
+      Kind: Sampler
+      DirectXBinding: { Register: 0, Space: 0 }
+      VulkanBinding: { Binding: 1 }
+    - Name: Out
+      Kind: RWBuffer
+      DirectXBinding: { Register: 0, Space: 0 }
+      VulkanBinding: { Binding: 2 }
+    - Name: TexCube
+      Kind: TextureCube
+      DirectXBinding: { Register: 1, Space: 0 }
+      VulkanBinding: { Binding: 3 }
+    - Name: Tex1D
+      Kind: Texture1D
+      DirectXBinding: { Register: 2, Space: 0 }
+      VulkanBinding: { Binding: 4 }
+    - Name: Tex3D
+      Kind: Texture3D
+      DirectXBinding: { Register: 3, Space: 0 }
+      VulkanBinding: { Binding: 5 }
+
+Results:
+  - Result: LODTest
+    Rule: BufferFloatULP
+    Actual: Out
+    Expected: Expected
+    ULPT: 1
+...
+#--- end
+
+# Unimplemented: https://github.com/llvm/llvm-project/issues/143523
+# XFAIL: Clang && DirectX
+
+# Unimplemented: https://github.com/llvm/offload-test-suite/issues/1226
+# XFAIL: Metal
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -T vs_6_6 -E mainVS -Fo %t-vs.o %t/vertex.hlsl
+# RUN: %dxc_target -T ps_6_6 -E mainPS -Fo %t-ps.o %t/pixel.hlsl
+# RUN: %offloader %t/pipeline.yaml %t-vs.o %t-ps.o

@@ -55,6 +55,56 @@ static llvm::Error toError(NS::Error *Err) {
   return llvm::createStringError(EC, ErrMsg);
 }
 
+static llvm::Error validateMetalSampleCount(MTL::Device *Device,
+                                            uint32_t SampleCount) {
+  if (auto Err = validateSampleCount(SampleCount, "SampleCount"))
+    return Err;
+  if (!Device->supportsTextureSampleCount(SampleCount))
+    return llvm::createStringError(
+        std::errc::not_supported,
+        "SampleCount %u is not supported on this Metal device.", SampleCount);
+  return llvm::Error::success();
+}
+
+static MTL::CompareFunction getMetalCompareFunction(CompareFunction Func) {
+  switch (Func) {
+  case CompareFunction::Never:
+    return MTL::CompareFunctionNever;
+  case CompareFunction::Less:
+    return MTL::CompareFunctionLess;
+  case CompareFunction::Equal:
+    return MTL::CompareFunctionEqual;
+  case CompareFunction::LessEqual:
+    return MTL::CompareFunctionLessEqual;
+  case CompareFunction::Greater:
+    return MTL::CompareFunctionGreater;
+  case CompareFunction::NotEqual:
+    return MTL::CompareFunctionNotEqual;
+  case CompareFunction::GreaterEqual:
+    return MTL::CompareFunctionGreaterEqual;
+  case CompareFunction::Always:
+    return MTL::CompareFunctionAlways;
+  }
+  llvm_unreachable("All compare function cases handled");
+}
+
+static void configureMetalStencilState(MTL::DepthStencilDescriptor *Desc,
+                                       const StencilState &State) {
+  if (!State.Enabled)
+    return;
+  MTL::StencilDescriptor *Stencil = MTL::StencilDescriptor::alloc()->init();
+  Stencil->setStencilCompareFunction(
+      getMetalCompareFunction(State.ComparisonOp));
+  Stencil->setStencilFailureOperation(MTL::StencilOperationKeep);
+  Stencil->setDepthFailureOperation(MTL::StencilOperationKeep);
+  Stencil->setDepthStencilPassOperation(MTL::StencilOperationKeep);
+  Stencil->setReadMask(0xff);
+  Stencil->setWriteMask(0xff);
+  Desc->setFrontFaceStencil(Stencil);
+  Desc->setBackFaceStencil(Stencil);
+  Stencil->release();
+}
+
 static llvm::Error toError(const IRError *Err, llvm::StringRef Context) {
   if (!Err)
     return llvm::Error::success();
@@ -114,6 +164,8 @@ static MTL::PixelFormat getMTLFormat(DataFormat Format, int Channels) {
   switch (Format) {
   case DataFormat::Int32:
     MTLFormats(32Sint) break;
+  case DataFormat::UInt32:
+    MTLFormats(32Uint) break;
   case DataFormat::Float32:
     MTLFormats(32Float) break;
   case DataFormat::UInt64:
@@ -478,15 +530,24 @@ public:
 class MTLTexture : public offloadtest::Texture {
 public:
   MTL::Texture *Tex;
+  MTL::Texture *ResolveTex;
   std::string Name;
   TextureCreateDesc Desc;
 
-  MTLTexture(MTL::Texture *Tex, llvm::StringRef Name, TextureCreateDesc Desc)
-      : offloadtest::Texture(GPUAPI::Metal), Tex(Tex), Name(Name), Desc(Desc) {}
+  MTLTexture(MTL::Texture *Tex, MTL::Texture *ResolveTex, llvm::StringRef Name,
+             TextureCreateDesc Desc)
+      : offloadtest::Texture(GPUAPI::Metal), Tex(Tex), ResolveTex(ResolveTex),
+        Name(Name), Desc(Desc) {}
 
   ~MTLTexture() override {
     if (Tex)
       Tex->release();
+    if (ResolveTex)
+      ResolveTex->release();
+  }
+
+  MTL::Texture *readbackTexture() const {
+    return ResolveTex ? ResolveTex : Tex;
   }
 
   TileShape querySparseTileShape(const Device &Dev) const override;
@@ -495,6 +556,17 @@ public:
 
   static bool classof(const offloadtest::Texture *T) {
     return T->getAPI() == GPUAPI::Metal;
+  }
+};
+
+class MTLSampler : public offloadtest::Sampler {
+public:
+  SamplerCreateDesc Desc;
+
+  const SamplerCreateDesc &getDesc() const override { return Desc; }
+
+  static bool classof(const offloadtest::Sampler *S) {
+    return S->getAPI() == GPUAPI::Metal;
   }
 };
 
@@ -743,21 +815,27 @@ public:
     auto &MTLSrc = static_cast<MTLBuffer &>(Src);
     auto &MTLDst = static_cast<MTLTexture &>(Dst);
 
-    // The upload buffer is laid out with a tightly packed row stride matching
-    // getTextureUploadRowStrideInBytes(), so the source bytes-per-row is the
-    // texture width times the element size.
+    // The upload buffer holds tightly packed texel data for every mip level
+    // (see createTextureWithData): each mip's rows are contiguous with no
+    // padding, and the mips follow one another. Copy one mip at a time, with
+    // the source bytes-per-row being that mip's width times the element size.
     const size_t ElemSize = getFormatSizeInBytes(MTLDst.Desc.Fmt);
-    const size_t RowBytes = MTLDst.Desc.Width * ElemSize;
-    const size_t ImageBytes = RowBytes * MTLDst.Desc.Height;
-    const MTL::Size CopySize(MTLDst.Desc.Width, MTLDst.Desc.Height, 1);
 
     insertDebugSignpost(llvm::formatv("copyBufferToTexture {0} -> {1}",
                                       MTLSrc.Name, MTLDst.Name)
                             .str());
-    BlitEnc->copyFromBuffer(MTLSrc.Buf, /*sourceOffset=*/0, RowBytes,
-                            ImageBytes, CopySize, MTLDst.Tex,
-                            /*destinationSlice=*/0, /*destinationLevel=*/0,
-                            MTL::Origin(0, 0, 0));
+    size_t CurrentOffset = 0;
+    for (uint32_t I = 0; I < MTLDst.Desc.MipLevels; ++I) {
+      const uint32_t MipWidth = std::max(1u, MTLDst.Desc.Width >> I);
+      const uint32_t MipHeight = std::max(1u, MTLDst.Desc.Height >> I);
+      const size_t RowBytes = MipWidth * ElemSize;
+      const size_t ImageBytes = RowBytes * MipHeight;
+      BlitEnc->copyFromBuffer(MTLSrc.Buf, CurrentOffset, RowBytes, ImageBytes,
+                              MTL::Size(MipWidth, MipHeight, 1), MTLDst.Tex,
+                              /*destinationSlice=*/0, /*destinationLevel=*/I,
+                              MTL::Origin(0, 0, 0));
+      CurrentOffset += ImageBytes;
+    }
     addBarrierScope(MTL::BarrierScopeTextures);
 
     return llvm::Error::success();
@@ -787,11 +865,20 @@ public:
     insertDebugSignpost(llvm::formatv("copyTextureToBuffer {0} -> {1}",
                                       MTLSrc.Name, MTLDst.Name)
                             .str());
-    BlitEnc->copyFromTexture(MTLSrc.Tex, /*sourceSlice=*/0, /*sourceLevel=*/0,
-                             MTL::Origin(0, 0, 0), CopySize, MTLDst.Buf,
+    BlitEnc->copyFromTexture(MTLSrc.readbackTexture(), /*sourceSlice=*/0,
+                             /*sourceLevel=*/0, MTL::Origin(0, 0, 0), CopySize,
+                             MTLDst.Buf,
                              /*destinationOffset=*/0, RowBytes, ImageBytes);
     addBarrierScope(MTL::BarrierScopeBuffers);
     return llvm::Error::success();
+  }
+
+  llvm::Error resolveTexture(offloadtest::Texture &,
+                             offloadtest::Texture &) override {
+    // Metal resolves through the render-pass store action.
+    return llvm::createStringError(
+        std::errc::not_supported,
+        "Multisample resolve is not supported on the Metal backend.");
   }
 
   // Defined out-of-line below — needs MTLDevice's full type for access to the
@@ -914,21 +1001,32 @@ public:
         NS::String::string(Label.data(), NS::UTF8StringEncoding));
   }
 
-  void setViewport(const offloadtest::Viewport &VP) override {
-    RenderEnc->setViewport(MTL::Viewport{
-        static_cast<double>(VP.X), static_cast<double>(VP.Y),
-        static_cast<double>(VP.Width), static_cast<double>(VP.Height),
-        static_cast<double>(VP.MinDepth), static_cast<double>(VP.MaxDepth)});
+  void setViewports(llvm::ArrayRef<offloadtest::Viewport> VPs) override {
+    assert(!VPs.empty() && "At least one viewport is required.");
+    assert(VPs.size() <= offloadtest::MaxViewports &&
+           "Viewport count exceeds Metal's per-encoder limit.");
+    llvm::SmallVector<MTL::Viewport, offloadtest::MaxViewports> MTLVPs;
+    for (const offloadtest::Viewport &VP : VPs)
+      MTLVPs.push_back(MTL::Viewport{
+          static_cast<double>(VP.X), static_cast<double>(VP.Y),
+          static_cast<double>(VP.Width), static_cast<double>(VP.Height),
+          static_cast<double>(VP.MinDepth), static_cast<double>(VP.MaxDepth)});
+    RenderEnc->setViewports(MTLVPs.data(),
+                            static_cast<NS::UInteger>(MTLVPs.size()));
     ViewportSet = true;
   }
 
-  void setScissor(const offloadtest::ScissorRect &Rect) override {
-    MTL::ScissorRect MTLRect;
-    MTLRect.x = static_cast<NS::UInteger>(Rect.X);
-    MTLRect.y = static_cast<NS::UInteger>(Rect.Y);
-    MTLRect.width = Rect.Width;
-    MTLRect.height = Rect.Height;
-    RenderEnc->setScissorRect(MTLRect);
+  void setScissors(llvm::ArrayRef<offloadtest::ScissorRect> Rects) override {
+    assert(!Rects.empty() && "At least one scissor rectangle is required.");
+    assert(Rects.size() <= offloadtest::MaxViewports &&
+           "Scissor count exceeds Metal's per-encoder limit.");
+    llvm::SmallVector<MTL::ScissorRect, offloadtest::MaxViewports> MTLRects;
+    for (const offloadtest::ScissorRect &Rect : Rects)
+      MTLRects.push_back({static_cast<NS::UInteger>(Rect.X),
+                          static_cast<NS::UInteger>(Rect.Y), Rect.Width,
+                          Rect.Height});
+    RenderEnc->setScissorRects(MTLRects.data(),
+                               static_cast<NS::UInteger>(MTLRects.size()));
     ScissorSet = true;
   }
 
@@ -1034,18 +1132,8 @@ MTLCommandBuffer::createRenderEncoder(
   auto &Pass = llvm::cast<MTLRenderPass>(*Desc.Pass);
   const offloadtest::RenderPassDesc &PassDesc = Pass.Desc;
 
-  if (Desc.ColorAttachments.size() != PassDesc.ColorAttachments.size())
-    return llvm::createStringError(
-        std::errc::invalid_argument,
-        "RenderPassBeginDesc color attachment count does not match its "
-        "RenderPass.");
-  if (PassDesc.DepthStencil.has_value() != (Desc.DepthStencil != nullptr))
-    return llvm::createStringError(std::errc::invalid_argument,
-                                   "RenderPassBeginDesc depth-stencil "
-                                   "presence does not match its RenderPass.");
-
   uint32_t Width = 0, Height = 0;
-  if (auto Err = findAndValidateRenderPassTextureSize(Desc, &Width, &Height))
+  if (auto Err = validateRenderPassBeginDesc(PassDesc, Desc, &Width, &Height))
     return Err;
 
   MTL::RenderPassDescriptor *MTLDesc =
@@ -1053,10 +1141,6 @@ MTLCommandBuffer::createRenderEncoder(
   auto DescScope = llvm::scope_exit([&] { MTLDesc->release(); });
 
   for (size_t I = 0; I < Desc.ColorAttachments.size(); ++I) {
-    if (!Desc.ColorAttachments[I])
-      return llvm::createStringError(
-          std::errc::invalid_argument,
-          "RenderPassBeginDesc has a null color attachment texture.");
     auto &Tex = llvm::cast<MTLTexture>(*Desc.ColorAttachments[I]);
     const offloadtest::ColorAttachmentFormatDesc &Color =
         PassDesc.ColorAttachments[I];
@@ -1064,7 +1148,14 @@ MTLCommandBuffer::createRenderEncoder(
     auto *CADesc = MTL::RenderPassColorAttachmentDescriptor::alloc()->init();
     CADesc->setTexture(Tex.Tex);
     CADesc->setLoadAction(getMTLLoadAction(Color.Load));
-    CADesc->setStoreAction(getMTLStoreAction(Color.Store));
+    if (Tex.ResolveTex) {
+      CADesc->setResolveTexture(Tex.ResolveTex);
+      CADesc->setStoreAction(Color.Store == offloadtest::StoreAction::Store
+                                 ? MTL::StoreActionStoreAndMultisampleResolve
+                                 : MTL::StoreActionMultisampleResolve);
+    } else {
+      CADesc->setStoreAction(getMTLStoreAction(Color.Store));
+    }
     if (Color.Load == offloadtest::LoadAction::Clear) {
       if (!Tex.getDesc().OptimizedClearValue) {
         CADesc->release();
@@ -1173,8 +1264,11 @@ public:
     // Parallel-indexed to `P.AccelStructs.BLAS`.
     llvm::SmallVector<std::unique_ptr<offloadtest::AccelerationStructure>>
         BLASes;
-    // Keyed by `TLASDesc::Name`.
-    llvm::StringMap<std::unique_ptr<offloadtest::AccelerationStructure>> TLASes;
+    // Keyed by `TLASDesc::Name`; each value holds `TLASDesc::ArraySize`
+    // handles (one per descriptor-array element).
+    llvm::StringMap<
+        llvm::SmallVector<std::unique_ptr<offloadtest::AccelerationStructure>>>
+        TLASes;
     // Vertex/index buffers consumed during AS builds; must outlive submission.
     llvm::SmallVector<std::unique_ptr<offloadtest::Buffer>> ASInputBuffers;
     // Per-AS header + contributions buffers; resident at dispatch.
@@ -1214,8 +1308,10 @@ public:
           llvm_unreachable("Not implemented yet."); // Requires a separate heap
         }
         Range.NumDescriptors = Binding.DescriptorCount;
-        Range.BaseShaderRegister = Binding.DXBinding.Register;
-        Range.RegisterSpace = Binding.DXBinding.Space;
+        assert(Binding.DXBinding.has_value() &&
+               "DXBinding must not be null when HeapIndex is not set.");
+        Range.BaseShaderRegister = Binding.DXBinding->Register;
+        Range.RegisterSpace = Binding.DXBinding->Space;
         Range.OffsetInDescriptorsFromTableStart = DescriptorIdx;
         llvm::outs() << "DescriptorRange[" << RangeIdx << "] {"
                      << " Type=" << static_cast<uint32_t>(Range.RangeType)
@@ -1426,13 +1522,34 @@ public:
       Desc = MTL::TextureDescriptor::textureBufferDescriptor(
           Format, Width, MTL::ResourceStorageModeManaged, UsageFlags);
       break;
+    case ResourceKind::Texture1D:
+    case ResourceKind::RWTexture1D:
+      // Metal Shader Converter maps Texture1D to a 2D texture with height 1.
+      Desc =
+          MTL::TextureDescriptor::texture2DDescriptor(Format, Width, 1, false);
+      break;
     case ResourceKind::Texture2D:
     case ResourceKind::RWTexture2D:
       Desc = MTL::TextureDescriptor::texture2DDescriptor(Format, Width, Height,
                                                          false);
       break;
+    case ResourceKind::Texture3D:
+    case ResourceKind::RWTexture3D:
+      Desc = MTL::TextureDescriptor::texture2DDescriptor(Format, Width, Height,
+                                                         false);
+      Desc->setTextureType(MTL::TextureType3D);
+      Desc->setDepth(B.OutputProps.Depth);
+      break;
     case ResourceKind::Sampler:
       llvm_unreachable("Not implemented yet.");
+    case ResourceKind::Texture1DArray:
+    case ResourceKind::RWTexture1DArray:
+    case ResourceKind::Texture2DArray:
+    case ResourceKind::RWTexture2DArray:
+      llvm_unreachable("Texture arrays aren't supported in Metal.");
+    case ResourceKind::TextureCube:
+    case ResourceKind::TextureCubeArray:
+      llvm_unreachable("Texture cubes aren't supported in Metal.");
     case ResourceKind::SampledTexture2D:
       llvm_unreachable("SampledTextures aren't supported in Metal.");
     case ResourceKind::StructuredBuffer:
@@ -1446,20 +1563,28 @@ public:
     }
 
     MTL::Texture *NewTex = Device->newTexture(Desc);
-    NewTex->replaceRegion(MTL::Region(0, 0, Width, Height), 0,
-                          B.Data[ResourceArrayIndex].get(),
-                          Width * R.getElementSize());
+    const bool Is3D =
+        R.isTexture() && R.getTextureDimension() == ResourceDimension::Dim3D;
+    const uint64_t Depth = Is3D ? B.OutputProps.Depth : 1;
+    const size_t RowBytes = Width * R.getElementSize();
+    const size_t ImageBytes = Is3D ? RowBytes * Height : 0;
+    NewTex->replaceRegion(MTL::Region(0, 0, 0, Width, Height, Depth), 0, 0,
+                          B.Data[ResourceArrayIndex].get(), RowBytes,
+                          ImageBytes);
     return NewTex;
   }
 
   llvm::Expected<ResourceBundle> createSRV(Resource &R) {
+    assert(R.DXBinding.has_value() &&
+           "DXBinding must not be null when HeapIndex is not set.");
+
     ResourceBundle Bundle;
 
     for (size_t RegOffset = 0; RegOffset < R.BufferPtr->Data.size();
          ++RegOffset) {
       llvm::outs() << "Creating SRV: { Size = " << R.size() << ", Register = t"
-                   << R.DXBinding.Register + RegOffset
-                   << ", Space = " << R.DXBinding.Space;
+                   << R.DXBinding->Register + RegOffset
+                   << ", Space = " << R.DXBinding->Space;
       llvm::outs() << " }\n";
 
       auto ResourceOrErr = createResource(R, RegOffset);
@@ -1473,13 +1598,16 @@ public:
 
   // TODO: counter buffer via IRRuntimeCreateAppendBufferView?
   llvm::Expected<ResourceBundle> createUAV(Resource &R) {
+    assert(R.DXBinding.has_value() &&
+           "DXBinding must not be null when HeapIndex is not set.");
+
     ResourceBundle Bundle;
 
     for (size_t RegOffset = 0; RegOffset < R.BufferPtr->Data.size();
          ++RegOffset) {
       llvm::outs() << "Creating UAV: { Size = " << R.size() << ", Register = u"
-                   << R.DXBinding.Register + RegOffset
-                   << ", Space = " << R.DXBinding.Space
+                   << R.DXBinding->Register + RegOffset
+                   << ", Space = " << R.DXBinding->Space
                    << ", HasCounter = " << R.HasCounter;
       llvm::outs() << " }\n";
 
@@ -1493,13 +1621,16 @@ public:
   }
 
   llvm::Expected<ResourceBundle> createCBV(Resource &R) {
+    assert(R.DXBinding.has_value() &&
+           "DXBinding must not be null when HeapIndex is not set.");
+
     ResourceBundle Bundle;
 
     for (size_t RegOffset = 0; RegOffset < R.BufferPtr->Data.size();
          ++RegOffset) {
       llvm::outs() << "Creating CBV: { Size = " << R.size() << ", Register = b"
-                   << R.DXBinding.Register + RegOffset
-                   << ", Space = " << R.DXBinding.Space << " }\n";
+                   << R.DXBinding->Register + RegOffset
+                   << ", Space = " << R.DXBinding->Space << " }\n";
 
       auto ResourceOrErr = createResource(R, RegOffset);
       if (!ResourceOrErr)
@@ -1567,11 +1698,9 @@ public:
     return HeapIdx;
   }
 
-  llvm::Expected<std::unique_ptr<AccelerationStructure>> createAS(Resource &R) {
-    assert(R.TLASPtr && "AS resource must be resolved to a TLAS");
-    assert(R.getArraySize() == 1 && "AS arrays not yet supported");
-    auto SizesOrErr =
-        getTLASBuildSizes(static_cast<uint32_t>(R.TLASPtr->Instances.size()));
+  llvm::Expected<std::unique_ptr<AccelerationStructure>>
+  createAS(uint32_t InstanceCount) {
+    auto SizesOrErr = getTLASBuildSizes(InstanceCount);
     if (!SizesOrErr)
       return SizesOrErr.takeError();
     return createTLAS(*SizesOrErr);
@@ -1583,14 +1712,21 @@ public:
          this](Resource &R,
                llvm::SmallVectorImpl<ResourcePair> &Resources) -> llvm::Error {
       if (R.isAccelerationStructure()) {
-        auto ASOrErr = createAS(R);
-        if (!ASOrErr)
-          return ASOrErr.takeError();
+        assert(R.TLASPtr && "AS resource must be resolved to a TLAS");
+        const TLASDesc &TD = *R.TLASPtr;
         ResourceBundle Bundle;
-        Bundle.emplace_back(
-            llvm::cast<MetalAccelerationStructure>(ASOrErr->get()));
-        auto Inserted =
-            IS.TLASes.try_emplace(R.TLASPtr->Name, std::move(*ASOrErr));
+        llvm::SmallVector<std::unique_ptr<AccelerationStructure>> Handles;
+        Handles.reserve(TD.ArraySize);
+        for (uint32_t Elt = 0; Elt < TD.ArraySize; ++Elt) {
+          auto ASOrErr =
+              createAS(static_cast<uint32_t>(TD.Instances[Elt].size()));
+          if (!ASOrErr)
+            return ASOrErr.takeError();
+          Bundle.emplace_back(
+              llvm::cast<MetalAccelerationStructure>(ASOrErr->get()));
+          Handles.push_back(std::move(*ASOrErr));
+        }
+        auto Inserted = IS.TLASes.try_emplace(TD.Name, std::move(Handles));
         assert(Inserted.second && "TLAS bound to multiple resources NYI");
         (void)Inserted;
         Resources.emplace_back(&R, std::move(Bundle));
@@ -1638,46 +1774,54 @@ public:
     uint32_t HeapIndex = 0;
     for (auto &T : IS.DescTables) {
       for (auto &R : T.Resources) {
-        if (MetalAccelerationStructure *MTLAS = R.second[0].AS) {
+        if (R.first->isAccelerationStructure()) {
           // The Metal shader converter binds the AS indirectly through an
           // `IRRaytracingAccelerationStructureGPUHeader` buffer carrying the
           // AS's `gpuResourceID` and a pointer to an instance-contributions
           // array (one `uint32` per instance, equivalent to D3D12's
           // `InstanceContributionToHitGroupIndex`).
-          const uint32_t InstCount =
-              static_cast<uint32_t>(R.first->TLASPtr->Instances.size());
-          llvm::SmallVector<uint32_t> Contributions;
-          Contributions.reserve(InstCount);
-          for (const auto &Inst : R.first->TLASPtr->Instances)
-            Contributions.push_back(Inst.InstanceContributionToHitGroupIndex &
-                                    0xFFFFFFu);
-          const BufferCreateDesc Desc = BufferCreateDesc::uploadBuffer();
-          auto ContribBufOrErr = createBufferWithData(
-              *IS.CB->Dev, "AS-Contributions", Desc, Contributions.data(),
-              InstCount * sizeof(uint32_t), nullptr, nullptr);
-          if (!ContribBufOrErr)
-            return ContribBufOrErr.takeError();
-          auto *MTLContrib = llvm::cast<MTLBuffer>(ContribBufOrErr->get());
-          auto HeaderBufOrErr = IS.CB->Dev->createBuffer(
-              "AS-Header", Desc,
-              sizeof(IRRaytracingAccelerationStructureGPUHeader));
-          if (!HeaderBufOrErr)
-            return HeaderBufOrErr.takeError();
-          auto *MTLHeader = llvm::cast<MTLBuffer>(HeaderBufOrErr->get());
-          IRRaytracingSetAccelerationStructure(
-              static_cast<uint8_t *>(MTLHeader->Buf->contents()),
-              MTLAS->AccelStruct->gpuResourceID(),
-              static_cast<uint8_t *>(MTLContrib->Buf->contents()),
-              MTLContrib->Buf->gpuAddress(), Contributions.data(), InstCount);
+          const TLASDesc &TD = *R.first->TLASPtr;
+          assert(R.second.size() == TD.ArraySize &&
+                 "AS bundle must hold one ResourceSet per array element");
+          for (uint32_t Elt = 0; Elt < TD.ArraySize; ++Elt) {
+            auto *MTLAS =
+                llvm::cast<MetalAccelerationStructure>(R.second[Elt].AS);
+            const auto &EltInstances = TD.Instances[Elt];
+            const uint32_t InstCount =
+                static_cast<uint32_t>(EltInstances.size());
+            llvm::SmallVector<uint32_t> Contributions;
+            Contributions.reserve(InstCount);
+            for (const auto &Inst : EltInstances)
+              Contributions.push_back(Inst.InstanceContributionToHitGroupIndex &
+                                      0xFFFFFFu);
+            const BufferCreateDesc Desc = BufferCreateDesc::uploadBuffer();
+            auto ContribBufOrErr = createBufferWithData(
+                *IS.CB->Dev, "AS-Contributions", Desc, Contributions.data(),
+                InstCount * sizeof(uint32_t), nullptr, nullptr);
+            if (!ContribBufOrErr)
+              return ContribBufOrErr.takeError();
+            auto *MTLContrib = llvm::cast<MTLBuffer>(ContribBufOrErr->get());
+            auto HeaderBufOrErr = IS.CB->Dev->createBuffer(
+                "AS-Header", Desc,
+                sizeof(IRRaytracingAccelerationStructureGPUHeader));
+            if (!HeaderBufOrErr)
+              return HeaderBufOrErr.takeError();
+            auto *MTLHeader = llvm::cast<MTLBuffer>(HeaderBufOrErr->get());
+            IRRaytracingSetAccelerationStructure(
+                static_cast<uint8_t *>(MTLHeader->Buf->contents()),
+                MTLAS->AccelStruct->gpuResourceID(),
+                static_cast<uint8_t *>(MTLContrib->Buf->contents()),
+                MTLContrib->Buf->gpuAddress(), Contributions.data(), InstCount);
 
-          IRDescriptorTableSetAccelerationStructure(
-              IS.DescHeap->getEntryHandle(HeapIndex),
-              MTLHeader->Buf->gpuAddress());
+            IRDescriptorTableSetAccelerationStructure(
+                IS.DescHeap->getEntryHandle(HeapIndex + Elt),
+                MTLHeader->Buf->gpuAddress());
 
-          // The shader dereferences the contributions buffer through the
-          // header, so both must be resident at dispatch.
-          IS.ASDescriptorBuffers.push_back(std::move(*HeaderBufOrErr));
-          IS.ASDescriptorBuffers.push_back(std::move(*ContribBufOrErr));
+            // The shader dereferences the contributions buffer through the
+            // header, so both must be resident at dispatch.
+            IS.ASDescriptorBuffers.push_back(std::move(*HeaderBufOrErr));
+            IS.ASDescriptorBuffers.push_back(std::move(*ContribBufOrErr));
+          }
           HeapIndex += R.first->getArraySize();
           continue;
         }
@@ -1750,7 +1894,8 @@ public:
     for (auto &AS : IS.BLASes)
       MarkASResident(AS);
     for (auto &Entry : IS.TLASes)
-      MarkASResident(Entry.second);
+      for (auto &AS : Entry.second)
+        MarkASResident(AS);
     for (auto &B : IS.ASDescriptorBuffers)
       NativeEncoder->useResource(llvm::cast<MTLBuffer>(B.get())->Buf,
                                  MTL::ResourceUsageRead);
@@ -1779,7 +1924,8 @@ public:
           "No render target bound for graphics pipeline.");
     const CPUBuffer &OutBuf = *P.Bindings.RTargetBufferPtr;
 
-    auto TexOrErr = offloadtest::createRenderTargetFromCPUBuffer(*this, OutBuf);
+    auto TexOrErr = offloadtest::createRenderTargetFromCPUBuffer(
+        *this, OutBuf, P.Bindings.SampleCount);
     if (!TexOrErr)
       return TexOrErr.takeError();
 
@@ -1798,7 +1944,8 @@ public:
   llvm::Error createDepthStencil(Pipeline &P, InvocationState &IS) {
     auto TexOrErr = offloadtest::createDefaultDepthStencilTarget(
         *this, P.Bindings.RTargetBufferPtr->OutputProps.Width,
-        P.Bindings.RTargetBufferPtr->OutputProps.Height);
+        P.Bindings.RTargetBufferPtr->OutputProps.Height, P.Bindings.SampleCount,
+        static_cast<uint8_t>(P.Stencil ? P.Stencil->ClearValue : 0));
     if (!TexOrErr)
       return TexOrErr.takeError();
     IS.DepthStencil = std::move(*TexOrErr);
@@ -1846,15 +1993,13 @@ public:
                                         MTL::ResourceUsageWrite);
     }
 
-    Viewport VP;
-    VP.Width = static_cast<float>(Width);
-    VP.Height = static_cast<float>(Height);
-    Encoder.setViewport(VP);
-
-    ScissorRect Scissor;
-    Scissor.Width = static_cast<uint32_t>(Width);
-    Scissor.Height = static_cast<uint32_t>(Height);
-    Encoder.setScissor(Scissor);
+    const llvm::SmallVector<Viewport> Viewports = P.Bindings.getViewports();
+    const llvm::SmallVector<ScissorRect> Scissors = P.Bindings.getScissors();
+    const uint32_t ViewportCount = P.Bindings.getViewportCount();
+    assert(Viewports.size() == ViewportCount);
+    assert(Scissors.size() == ViewportCount);
+    Encoder.setViewports(Viewports);
+    Encoder.setScissors(Scissors);
 
     if (P.isTraditionalRaster()) {
       if (IS.VB)
@@ -1881,7 +2026,7 @@ public:
     MTL::BlitCommandEncoder *Blit = IS.CB->CmdBuffer->blitCommandEncoder();
     const size_t ElemSize = getFormatSizeInBytes(FBTex.Desc.Fmt);
     const size_t RowBytes = Width * ElemSize;
-    Blit->copyFromTexture(FBTex.Tex, 0, 0, MTL::Origin(0, 0, 0),
+    Blit->copyFromTexture(FBTex.readbackTexture(), 0, 0, MTL::Origin(0, 0, 0),
                           MTL::Size(Width, Height, 1), FBReadback.Buf, 0,
                           RowBytes, 0);
     Blit->endEncoding();
@@ -1908,8 +2053,13 @@ public:
           const uint64_t Width = R.isTexture() ? B.OutputProps.Width
                                                : R.size() / R.getElementSize();
           const uint64_t Height = R.isTexture() ? B.OutputProps.Height : 1;
-          Tex->getBytes(DataIt->get(), Width * R.getElementSize(),
-                        MTL::Region(0, 0, Width, Height), 0);
+          const bool Is3D = R.isTexture() &&
+                            R.getTextureDimension() == ResourceDimension::Dim3D;
+          const uint64_t Depth = Is3D ? B.OutputProps.Depth : 1;
+          const size_t RowBytes = Width * R.getElementSize();
+          const size_t ImageBytes = Is3D ? RowBytes * Height : 0;
+          Tex->getBytes(DataIt->get(), RowBytes, ImageBytes,
+                        MTL::Region(0, 0, 0, Width, Height, Depth), 0, 0);
         }
       }
 
@@ -2267,6 +2417,8 @@ public:
   createTexture(std::string Name, const TextureCreateDesc &Desc) override {
     if (auto Err = validateTextureCreateDesc(Desc))
       return Err;
+    if (auto Err = validateMetalSampleCount(Device, Desc.SampleCount))
+      return Err;
 
     MTL::TextureDescriptor *TDesc = MTL::TextureDescriptor::texture2DDescriptor(
         getMetalPixelFormat(Desc.Fmt), Desc.Width, Desc.Height,
@@ -2274,17 +2426,51 @@ public:
     TDesc->setMipmapLevelCount(Desc.MipLevels);
     TDesc->setStorageMode(getMetalTextureStorageMode(Desc.Location));
     TDesc->setUsage(getMetalTextureUsage(Desc.Usage));
+    if (Desc.SampleCount > 1) {
+      TDesc->setTextureType(MTL::TextureType2DMultisample);
+      TDesc->setSampleCount(Desc.SampleCount);
+    }
 
     MTL::Texture *Tex = Device->newTexture(TDesc);
     if (!Tex)
       return llvm::createStringError(std::errc::not_enough_memory,
                                      "Failed to create Metal texture.");
-    return std::make_unique<MTLTexture>(Tex, Name, Desc);
+
+    MTL::Texture *ResolveTex = nullptr;
+    if (Desc.SampleCount > 1 &&
+        (Desc.Usage & TextureUsage::RenderTarget) != 0) {
+      MTL::TextureDescriptor *ResolveDesc =
+          MTL::TextureDescriptor::texture2DDescriptor(
+              getMetalPixelFormat(Desc.Fmt), Desc.Width, Desc.Height,
+              /*mipmapped=*/false);
+      ResolveDesc->setStorageMode(getMetalTextureStorageMode(Desc.Location));
+      ResolveDesc->setUsage(MTL::TextureUsageRenderTarget);
+      ResolveTex = Device->newTexture(ResolveDesc);
+      if (!ResolveTex) {
+        Tex->release();
+        return llvm::createStringError(
+            std::errc::not_enough_memory,
+            "Failed to create Metal multisample resolve texture.");
+      }
+    }
+
+    return std::make_unique<MTLTexture>(Tex, ResolveTex, Name, Desc);
+  }
+
+  llvm::Expected<std::unique_ptr<Sampler>>
+  createSampler(std::string, const SamplerCreateDesc &) override {
+    return llvm::createStringError("createSampler is unimplemented on Metal.");
   }
 
   uint32_t getTextureUploadRowStrideInBytes(
       const TextureCreateDesc &Desc) const override {
     return Desc.Width * getFormatSizeInBytes(Desc.Fmt);
+  }
+
+  TextureUploadLayout
+  getTextureUploadLayout(const TextureCreateDesc &Desc) const override {
+    // copyBufferToTexture consumes a tightly-packed staging buffer.
+    return computeTightTextureUploadLayout(Desc);
   }
 
   llvm::Expected<std::unique_ptr<offloadtest::CommandBuffer>>
@@ -2298,6 +2484,8 @@ public:
 
   llvm::Expected<std::unique_ptr<offloadtest::RenderPass>>
   createRenderPass(const offloadtest::RenderPassDesc &Desc) override {
+    if (auto Err = validateMetalSampleCount(Device, Desc.SampleCount))
+      return Err;
     return std::make_unique<MTLRenderPass>(Desc);
   }
 
@@ -2356,6 +2544,12 @@ public:
   createTraditionalRasterPipeline(
       llvm::StringRef Name, const BindingsDesc &BindingsDesc,
       const TraditionalRasterPipelineCreateDesc &Desc) override {
+    if (Desc.ShadingRate != FragmentShadingRate::Rate1x1)
+      return llvm::createStringError(
+          std::errc::not_supported,
+          "Fragment shading rates are not supported on the Metal backend.");
+    if (auto Err = validateMetalSampleCount(Device, Desc.SampleCount))
+      return Err;
     if (Desc.GS)
       return llvm::createStringError(
           std::errc::not_supported,
@@ -2430,6 +2624,7 @@ public:
     auto RPDescScope = llvm::scope_exit([&] { RPDesc->release(); });
     RPDesc->setVertexFunction(VSFn);
     RPDesc->setFragmentFunction(PSFn);
+    RPDesc->setRasterSampleCount(Desc.SampleCount);
 
     // Build vertex descriptor from InputLayout.
     if (!InputLayout.empty()) {
@@ -2533,8 +2728,15 @@ public:
         MTL::DepthStencilDescriptor::alloc()->init();
     DSDesc->setDepthCompareFunction(MTL::CompareFunctionLess);
     DSDesc->setDepthWriteEnabled(true);
+    configureMetalStencilState(DSDesc, Desc.Stencil);
     MTL::DepthStencilState *DSState = Device->newDepthStencilState(DSDesc);
     DSDesc->release();
+    if (!DSState) {
+      PSO->release();
+      return llvm::createStringError(
+          std::errc::not_supported,
+          "Failed to create Metal depth/stencil state.");
+    }
 
     return std::make_unique<MTLPipelineState>(Name, std::move(RootSig),
                                               std::move(ArgBuffer), PSO,
@@ -2544,6 +2746,12 @@ public:
   llvm::Expected<std::unique_ptr<PipelineState>> createMeshShaderRasterPipeline(
       llvm::StringRef Name, const BindingsDesc &BindingsDesc,
       const MeshShaderRasterPipelineCreateDesc &Desc) override {
+    if (Desc.ShadingRate != FragmentShadingRate::Rate1x1)
+      return llvm::createStringError(
+          std::errc::not_supported,
+          "Fragment shading rates are not supported on the Metal backend.");
+    if (auto Err = validateMetalSampleCount(Device, Desc.SampleCount))
+      return Err;
     IRRootSignaturePtr RootSig;
     std::unique_ptr<MTLTopLevelArgumentBuffer> ArgBuffer;
     if (auto Err = createRootSignature(BindingsDesc, /*IsGraphics=*/true,
@@ -2607,6 +2815,7 @@ public:
     auto DescScope = llvm::scope_exit([&] { MSPDesc->release(); });
 
     MSPDesc->setMeshFunction(MSFn.get());
+    MSPDesc->setRasterSampleCount(Desc.SampleCount);
     if (ASFn)
       MSPDesc->setObjectFunction(ASFn.get());
     if (PSFn)
@@ -2637,8 +2846,15 @@ public:
         MTL::DepthStencilDescriptor::alloc()->init();
     DSDesc->setDepthCompareFunction(MTL::CompareFunctionLess);
     DSDesc->setDepthWriteEnabled(true);
+    configureMetalStencilState(DSDesc, Desc.Stencil);
     MTL::DepthStencilState *DSState = Device->newDepthStencilState(DSDesc);
     DSDesc->release();
+    if (!DSState) {
+      PSO->release();
+      return llvm::createStringError(
+          std::errc::not_supported,
+          "Failed to create Metal depth/stencil state.");
+    }
 
     // Pull threads-per-threadgroup from shader reflection.
     MTL::Size MeshTGSize(1, 1, 1);
@@ -2840,8 +3056,7 @@ public:
       for (auto &R : S.Resources) {
         ResourceBindingDesc ResourceBinding = {};
         ResourceBinding.Kind = R.Kind;
-        ResourceBinding.DXBinding.Register = R.DXBinding.Register;
-        ResourceBinding.DXBinding.Space = R.DXBinding.Space;
+        ResourceBinding.DXBinding = R.DXBinding;
         ResourceBinding.VKBinding = R.VKBinding;
         ResourceBinding.DescriptorCount = R.getArraySize();
         Layout.ResourceBindings.push_back(ResourceBinding);
@@ -2880,7 +3095,11 @@ public:
       if (P.isTraditionalRaster()) {
         TraditionalRasterPipelineCreateDesc PipelineDesc = {};
         PipelineDesc.Topology = P.Bindings.Topology;
+        PipelineDesc.ShadingRate = P.ShadingRate;
+        PipelineDesc.Stencil = P.Stencil.value_or(StencilState{});
         PipelineDesc.DSFormat = Format::D32FloatS8Uint;
+        PipelineDesc.ViewportCount = P.Bindings.getViewportCount();
+        PipelineDesc.SampleCount = P.Bindings.SampleCount;
         PipelineDesc.RTFormats = RTFormats;
         for (auto &Shader : P.Shaders) {
           ShaderContainer SC = {};
@@ -2909,7 +3128,11 @@ public:
       } else if (P.isMeshShaderRaster()) {
         MeshShaderRasterPipelineCreateDesc PipelineDesc = {};
         PipelineDesc.Topology = P.Bindings.Topology;
+        PipelineDesc.ShadingRate = P.ShadingRate;
+        PipelineDesc.Stencil = P.Stencil.value_or(StencilState{});
         PipelineDesc.DSFormat = Format::D32FloatS8Uint;
+        PipelineDesc.ViewportCount = P.Bindings.getViewportCount();
+        PipelineDesc.SampleCount = P.Bindings.SampleCount;
         PipelineDesc.RTFormats = RTFormats;
         for (auto &Shader : P.Shaders) {
           ShaderContainer SC = {};
@@ -2935,10 +3158,13 @@ public:
       DSAttachment.Fmt = Format::D32FloatS8Uint;
       DSAttachment.DepthLoad = LoadAction::Clear;
       DSAttachment.DepthStore = StoreAction::Store;
-      DSAttachment.StencilLoad = LoadAction::DontCare;
+      DSAttachment.StencilLoad = P.Stencil && P.Stencil->Enabled
+                                     ? LoadAction::Clear
+                                     : LoadAction::DontCare;
       DSAttachment.StencilStore = StoreAction::DontCare;
 
       RenderPassDesc PassDesc;
+      PassDesc.SampleCount = P.Bindings.SampleCount;
       PassDesc.ColorAttachments.push_back(ColorAttachment);
       PassDesc.DepthStencil = DSAttachment;
 

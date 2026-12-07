@@ -1,0 +1,315 @@
+#--- vertex.hlsl
+struct VSInput {
+  float3 Pos : POSITION;
+};
+
+struct VSOutput {
+  float4 Pos : SV_POSITION;
+};
+
+VSOutput mainVS(VSInput input) {
+  VSOutput output;
+  output.Pos = float4(input.Pos, 1.0f);
+  return output;
+}
+
+#--- pixel.hlsl
+[[vk::binding(0, 0)]] Texture2D<float4> Tex2D : register(t0);
+[[vk::binding(1, 0)]] SamplerState Samp0 : register(s0); // Mag=Nearest, Min=Linear
+[[vk::binding(2, 0)]] SamplerState Samp1 : register(s1); // Mag=Linear, Min=Nearest
+[[vk::binding(3, 0)]] RWBuffer<float4> Out : register(u0);
+[[vk::binding(4, 0)]] TextureCube<float4> TexCube : register(t1);
+[[vk::binding(5, 0)]] Texture1D<float4> Tex1D : register(t2);
+[[vk::binding(6, 0)]] Texture3D<float4> Tex3D : register(t3);
+
+float4 mainPS(float4 Pos : SV_POSITION) : SV_Target {
+  // Base UV at texture center (0.5, 0.5).
+  float2 BaseUV = float2(0.5, 0.5);
+
+  uint2 GTid = (uint2)Pos.xy;
+  float2 offset = float2(GTid.xy);
+
+  // 1. Magnification UVs: Small delta (0.0001). LOD < 0. GPU selects MagFilter.
+  float2 uv_mag = BaseUV + offset * 0.0001;
+
+  // 2. Minification UVs: Large delta (2.0). LOD > 0. GPU selects MinFilter.
+  float2 uv_min = BaseUV + offset * 2.0;
+
+  // Only check the first thread in the quad where UV is exactly (0.5, 0.5).
+  // We expect:
+  // Samp0 (Mag=Nearest, Min=Linear):
+  //   Sample(uv_mag) -> Mag(Nearest) -> White (mip 0)
+  //   Sample(uv_min) -> Min(Linear)  -> Magenta (mip 1)
+  float4 r0 = Tex2D.Sample(Samp0, uv_mag);
+  float4 r1 = Tex2D.Sample(Samp0, uv_min);
+
+  // Samp1 (Mag=Linear, Min=Nearest):
+  //   Sample(uv_mag) -> Mag(Linear)  -> Grey (mip 0)
+  //   Sample(uv_min) -> Min(Nearest) -> Magenta (mip 1)
+  float4 r2 = Tex2D.Sample(Samp1, uv_mag);
+  float4 r3 = Tex2D.Sample(Samp1, uv_min);
+
+  // Overloads with Offset
+  // Offset (-1, -1) applied to (0.5001, 0.5001) effectively samples near (0,0) -> Red
+  float4 r4 = Tex2D.Sample(Samp0, uv_mag, int2(-1, -1));
+
+  // Overloads with Offset and Clamp
+  // Clamp 0.0f should behave normally (Red)
+  float4 r5 = Tex2D.Sample(Samp0, uv_mag, int2(-1, -1), 0.0f);
+
+  // TextureCube::Sample takes a float3 direction and derives its LOD from
+  // screen-space derivatives just as the 2D case does. Face +X is Red at mip 0
+  // and Yellow at mip 1, face -Z is Blue then Green, so magnification and
+  // minification pick within each face's own mip chain. There is no offset
+  // overload for a cube, but the clamp overload does exist.
+  float3 CubeMag = float3(1, 0, 0) + float3(offset * 0.0001, 0);
+  float3 CubeMin = float3(1, 0, 0) + float3(offset * 2.0, 0);
+  float4 r6 = TexCube.Sample(Samp1, CubeMag);
+  float4 r7 = TexCube.Sample(Samp1, CubeMin);
+
+  float3 CubeMagZ = float3(0, 0, -1) + float3(offset * 0.0001, 0);
+  float4 r8 = TexCube.Sample(Samp1, CubeMagZ);
+
+  // Sample with an LOD clamp; 0.0 leaves it at mip 0.
+  float4 r9 = TexCube.Sample(Samp1, CubeMag, 0.0f);
+
+  // Texture1D::Sample
+  // Use 0.375 to avoid the nearest-filter tie at 0.5.
+  float u_mag = 0.375 + float(GTid.x) * 0.0001;
+  float u_min = 0.5 + float(GTid.x) * 2.0;
+
+  float4 r10 = Tex1D.Sample(Samp0, u_mag);
+  float4 r11 = Tex1D.Sample(Samp0, u_min);
+
+  float4 r12 = Tex1D.Sample(Samp1, u_mag);
+  float4 r13 = Tex1D.Sample(Samp1, u_min);
+
+  float4 r14 = Tex1D.Sample(Samp0, u_mag, 1);
+
+  float4 r15 = Tex1D.Sample(Samp0, u_mag, 1, 0.0);
+
+  // Texture3D::Sample. Vary only z so the depth gradient drives the LOD.
+  // Use 0.375 to avoid the nearest-filter tie at 0.5.
+  float3 uvw_mag = float3(0.25, 0.25, 0.375 + float(GTid.x) * 0.0001);
+  float3 uvw_min = float3(0.25, 0.25, 0.375 + float(GTid.x) * 2.0);
+
+  float4 r16 = Tex3D.Sample(Samp0, uvw_mag);
+  float4 r17 = Tex3D.Sample(Samp0, uvw_min);
+
+  float4 r18 = Tex3D.Sample(Samp1, uvw_mag);
+  float4 r19 = Tex3D.Sample(Samp1, uvw_min);
+
+  float4 r20 = Tex3D.Sample(Samp0, uvw_mag, int3(1, 1, 1));
+
+  float4 r21 = Tex3D.Sample(Samp0, uvw_mag, int3(1, 1, 1), 0.0);
+
+  if (all(GTid.xy == 0)) {
+    Out[0] = r0;
+    Out[1] = r1;
+    Out[2] = r2;
+    Out[3] = r3;
+    Out[4] = r4;
+    Out[5] = r5;
+    Out[6] = r6;
+    Out[7] = r7;
+    Out[8] = r8;
+    Out[9] = r9;
+    Out[10] = r10;
+    Out[11] = r11;
+    Out[12] = r12;
+    Out[13] = r13;
+    Out[14] = r14;
+    Out[15] = r15;
+    Out[16] = r16;
+    Out[17] = r17;
+    Out[18] = r18;
+    Out[19] = r19;
+    Out[20] = r20;
+    Out[21] = r21;
+  }
+  return float4(0,0,0,0);
+}
+
+//--- pipeline.yaml
+---
+Shaders:
+  - Stage: Vertex
+    Entry: mainVS
+  - Stage: Pixel
+    Entry: mainPS
+
+Buffers:
+  - Name: Tex2D
+    Format: Float32
+    Channels: 4
+    OutputProps: { Width: 2, Height: 2, Depth: 1, MipLevels: 2 }
+    Data: [ 1.0, 0.0, 0.0, 1.0,  # Red   (0,0)
+            0.0, 1.0, 0.0, 1.0,  # Green (1,0)
+            0.0, 0.0, 1.0, 1.0,  # Blue  (0,1)
+            1.0, 1.0, 1.0, 1.0,  # White (1,1)
+            1.0, 0.0, 1.0, 1.0 ] # Mip 1 (Magenta)
+
+  # Six 2x2 faces with 2 mips, slice-major, in the order +X, -X, +Y, -Y, +Z, -Z.
+  - Name: TexCube
+    Format: Float32
+    Channels: 4
+    OutputProps: { Width: 2, Height: 2, Depth: 1, MipLevels: 2, ArraySlices: 6 }
+    Data: [ # --- Face 0 (+X): mip 0 Red, mip 1 Yellow ---
+            1.0, 0.0, 0.0, 1.0,  1.0, 0.0, 0.0, 1.0,
+            1.0, 0.0, 0.0, 1.0,  1.0, 0.0, 0.0, 1.0,
+            1.0, 1.0, 0.0, 1.0,
+            # --- Face 1 (-X): uniform ---
+            0.5, 0.5, 0.5, 1.0,  0.5, 0.5, 0.5, 1.0,
+            0.5, 0.5, 0.5, 1.0,  0.5, 0.5, 0.5, 1.0,
+            0.5, 0.5, 0.5, 1.0,
+            # --- Face 2 (+Y): uniform ---
+            0.5, 0.5, 0.5, 1.0,  0.5, 0.5, 0.5, 1.0,
+            0.5, 0.5, 0.5, 1.0,  0.5, 0.5, 0.5, 1.0,
+            0.5, 0.5, 0.5, 1.0,
+            # --- Face 3 (-Y): uniform ---
+            0.5, 0.5, 0.5, 1.0,  0.5, 0.5, 0.5, 1.0,
+            0.5, 0.5, 0.5, 1.0,  0.5, 0.5, 0.5, 1.0,
+            0.5, 0.5, 0.5, 1.0,
+            # --- Face 4 (+Z): uniform ---
+            0.5, 0.5, 0.5, 1.0,  0.5, 0.5, 0.5, 1.0,
+            0.5, 0.5, 0.5, 1.0,  0.5, 0.5, 0.5, 1.0,
+            0.5, 0.5, 0.5, 1.0,
+            # --- Face 5 (-Z): mip 0 Blue, mip 1 Green ---
+            0.0, 0.0, 1.0, 1.0,  0.0, 0.0, 1.0, 1.0,
+            0.0, 0.0, 1.0, 1.0,  0.0, 0.0, 1.0, 1.0,
+            0.0, 1.0, 0.0, 1.0 ]
+
+  - Name: Tex1D
+    Format: Float32
+    Channels: 4
+    OutputProps: { Width: 2, Height: 1, Depth: 1, MipLevels: 2 }
+    Data: [ 1.0, 0.0, 0.0, 1.0,  # Red   (0)
+            0.0, 1.0, 0.0, 1.0,  # Green (1)
+            1.0, 0.0, 1.0, 1.0 ] # Mip 1 (Magenta)
+
+  - Name: Tex3D
+    Format: Float32
+    Channels: 4
+    OutputProps: { Width: 2, Height: 2, Depth: 2, MipLevels: 2 }
+    Data: [ 1.0, 0.0, 0.0, 1.0,  # Red     (0,0,0)
+            0.0, 1.0, 0.0, 1.0,  # Green   (1,0,0)
+            0.0, 0.0, 1.0, 1.0,  # Blue    (0,1,0)
+            1.0, 1.0, 1.0, 1.0,  # White   (1,1,0)
+            0.0, 1.0, 1.0, 1.0,  # Cyan    (0,0,1)
+            1.0, 0.0, 1.0, 1.0,  # Magenta (1,0,1)
+            1.0, 1.0, 0.0, 1.0,  # Yellow  (0,1,1)
+            0.0, 0.0, 0.0, 1.0,  # Black   (1,1,1)
+            1.0, 0.0, 1.0, 1.0 ] # Mip 1   (Magenta)
+
+  - Name: Out
+    Format: Float32
+    Channels: 4
+    FillSize: 352 # 22 * sizeof(float4)
+
+  - Name: Expected
+    Format: Float32
+    Channels: 4
+    Data: [ 1.0, 1.0, 1.0, 1.0,       # Samp0 Mag (Nearest) -> White
+            1.0, 0.0, 1.0, 1.0,       # Samp0 Min (Linear)  -> mip 1 Magenta
+            0.5, 0.5, 0.5, 1.0,       # Samp1 Mag (Linear)  -> Grey (mip 0)
+            1.0, 0.0, 1.0, 1.0,       # Samp1 Min (Nearest) -> mip 1 Magenta
+            1.0, 0.0, 0.0, 1.0,       # Offset (-1,-1) -> Red
+            1.0, 0.0, 0.0, 1.0,       # Offset (-1,-1) Clamp 0.0 -> Red
+            1.0, 0.0, 0.0, 1.0,       # Cube +X magnified -> mip 0 Red
+            1.0, 1.0, 0.0, 1.0,       # Cube +X minified  -> mip 1 Yellow
+            0.0, 0.0, 1.0, 1.0,       # Cube -Z magnified -> mip 0 Blue
+            1.0, 0.0, 0.0, 1.0,       # Cube +X, LOD clamp 0.0 -> mip 0 Red
+            1.0, 0.0, 0.0, 1.0,       # 1D Samp0 Mag (Nearest) -> Red
+            1.0, 0.0, 1.0, 1.0,       # 1D Samp0 Min (Linear)  -> mip 1 Magenta
+            0.75, 0.25, 0.0, 1.0,     # 1D Samp1 Mag (Linear)  -> Red/Green blend (mip 0)
+            1.0, 0.0, 1.0, 1.0,       # 1D Samp1 Min (Nearest) -> mip 1 Magenta
+            0.0, 1.0, 0.0, 1.0,       # 1D Offset (1) -> Green
+            0.0, 1.0, 0.0, 1.0,       # 1D Offset (1) Clamp 0.0 -> Green
+            1.0, 0.0, 0.0, 1.0,       # 3D Samp0 Mag (Nearest) -> Red
+            1.0, 0.0, 1.0, 1.0,       # 3D Samp0 Min (Linear)  -> mip 1 Magenta
+            0.75, 0.25, 0.25, 1.0,    # 3D Samp1 Mag (Linear)  -> Red/Cyan blend (mip 0)
+            1.0, 0.0, 1.0, 1.0,       # 3D Samp1 Min (Nearest) -> mip 1 Magenta
+            0.0, 0.0, 0.0, 1.0,       # 3D Offset (1,1,1) -> Black
+            0.0, 0.0, 0.0, 1.0 ]      # 3D Offset (1,1,1) Clamp 0.0 -> Black
+
+  - Name: RT
+    Format: Float32
+    Channels: 4
+    FillSize: 64
+    OutputProps: { Width: 2, Height: 2, Depth: 1 }
+
+  - Name: VB
+    Format: Float32
+    Channels: 3
+    Data: [-1.0, -1.0, 0.0,
+            3.0, -1.0, 0.0,
+           -1.0,  3.0, 0.0]
+
+Bindings:
+  VertexBuffer: VB
+  VertexAttributes:
+    - Format: Float32
+      Channels: 3
+      Offset: 0
+      Name: POSITION
+  RenderTarget: RT
+
+Samplers:
+  - Name: Samp0
+    Address: Clamp
+    MinFilter: Linear
+    MagFilter: Nearest
+  - Name: Samp1
+    Address: Clamp
+    MinFilter: Nearest
+    MagFilter: Linear
+
+DescriptorSets:
+  - Resources:
+    - Name: Tex2D
+      Kind: Texture2D
+      DirectXBinding: { Register: 0, Space: 0 }
+      VulkanBinding: { Binding: 0 }
+    - Name: Samp0
+      Kind: Sampler
+      DirectXBinding: { Register: 0, Space: 0 }
+      VulkanBinding: { Binding: 1 }
+    - Name: Samp1
+      Kind: Sampler
+      DirectXBinding: { Register: 1, Space: 0 }
+      VulkanBinding: { Binding: 2 }
+    - Name: Out
+      Kind: RWBuffer
+      DirectXBinding: { Register: 0, Space: 0 }
+      VulkanBinding: { Binding: 3 }
+    - Name: TexCube
+      Kind: TextureCube
+      DirectXBinding: { Register: 1, Space: 0 }
+      VulkanBinding: { Binding: 4 }
+    - Name: Tex1D
+      Kind: Texture1D
+      DirectXBinding: { Register: 2, Space: 0 }
+      VulkanBinding: { Binding: 5 }
+    - Name: Tex3D
+      Kind: Texture3D
+      DirectXBinding: { Register: 3, Space: 0 }
+      VulkanBinding: { Binding: 6 }
+
+Results:
+  - Result: SampleTest
+    Rule: BufferFloatULP
+    Actual: Out
+    Expected: Expected
+    ULPT: 1
+...
+#--- end
+
+# REQUIRES: LodClamp
+
+# Unimplemented: https://github.com/llvm/offload-test-suite/issues/1226
+# XFAIL: Metal
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -T vs_6_0 -E mainVS -Fo %t-vs.o %t/vertex.hlsl
+# RUN: %dxc_target -T ps_6_0 -E mainPS -Fo %t-ps.o %t/pixel.hlsl
+# RUN: %offloader %t/pipeline.yaml %t-vs.o %t-ps.o

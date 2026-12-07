@@ -36,6 +36,7 @@
 #include "API/Encoder.h"
 #include "API/FormatConversion.h"
 #include "DXFeatures.h"
+#include "Support/OffloadMigration.h"
 #include "Support/Pipeline.h"
 #include "Support/WinError.h"
 
@@ -49,8 +50,6 @@
 #include "llvm/Support/Signals.h"
 
 #include "../Util.h"
-
-#include "../Support/OffloadMigration.h"
 
 #include <atomic>
 #include <codecvt>
@@ -67,6 +66,7 @@ template <> char CapabilityValueEnum<directx::ShaderModel>::ID = 0;
 template <> char CapabilityValueEnum<directx::RootSignature>::ID = 0;
 template <> char CapabilityValueEnum<directx::MeshShaderTier>::ID = 0;
 template <> char CapabilityValueEnum<directx::RaytracingTier>::ID = 0;
+template <> char CapabilityValueEnum<directx::VariableShadingRateTier>::ID = 0;
 
 static std::mutex SignalHandlerMutex;
 static llvm::SmallVector<ID3D12DeviceX *> SignalHandlerDevices;
@@ -105,6 +105,155 @@ static uint32_t getAlignedTexturePitch(uint32_t Width, uint32_t ElementSize) {
   return llvm::alignTo(Width * ElementSize, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
 }
 
+static D3D12_RESOURCE_DIMENSION getDXResourceDimension(ResourceDimension Dim) {
+  switch (Dim) {
+  case ResourceDimension::Dim1D:
+    return D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+  case ResourceDimension::Dim2D:
+  case ResourceDimension::Cube:
+    // A cube map is a 2D resource with six slices per cube.
+    return D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  case ResourceDimension::Dim3D:
+    return D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+  }
+  llvm_unreachable("All texture dimensions handled");
+}
+
+// Only the fields GetCopyableFootprints consults are needed here; layout,
+// flags, and clear value do not affect the copyable footprint.
+static D3D12_RESOURCE_DESC getDXResourceDesc(const TextureCreateDesc &Desc) {
+  D3D12_RESOURCE_DESC TexDesc = {};
+  TexDesc.Dimension = getDXResourceDimension(Desc.Dim);
+  TexDesc.Width = Desc.Width;
+  TexDesc.Height = Desc.Height;
+  const uint32_t DepthOrArraySize =
+      Desc.Dim == ResourceDimension::Dim3D ? Desc.Depth : Desc.ArraySlices;
+  // These fields are UINT16. Callers must reject out-of-range values before
+  // getting here, otherwise these casts wrap silently.
+  assert(Desc.ArraySlices <= D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION &&
+         "Slice count must be range-checked before narrowing to UINT16");
+  assert(Desc.Depth <= D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION &&
+         "Depth must be range-checked before narrowing to UINT16");
+  assert(Desc.MipLevels <= D3D12_REQ_MIP_LEVELS &&
+         "Mip level count must be range-checked before narrowing to UINT16");
+  TexDesc.DepthOrArraySize = static_cast<UINT16>(DepthOrArraySize);
+  TexDesc.MipLevels = static_cast<UINT16>(Desc.MipLevels);
+  TexDesc.Format = getDXGIFormat(Desc.Fmt);
+  TexDesc.SampleDesc.Count = Desc.SampleCount;
+  return TexDesc;
+}
+
+static llvm::Error validateDXFormatSampleCount(ID3D12DeviceX *Device,
+                                               Format Fmt, uint32_t SampleCount,
+                                               bool IsDepthStencil) {
+  if (SampleCount == 1)
+    return llvm::Error::success();
+
+  const DXGI_FORMAT DXFmt = getDXGIFormat(Fmt);
+  D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS MSLevels = {};
+  MSLevels.Format = DXFmt;
+  MSLevels.SampleCount = SampleCount;
+  MSLevels.Flags = D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE;
+  if (auto Err = HR::toError(
+          Device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+                                      &MSLevels, sizeof(MSLevels)),
+          "Failed to query multisample quality levels."))
+    return Err;
+  if (MSLevels.NumQualityLevels == 0)
+    return llvm::createStringError(
+        std::errc::not_supported,
+        "SampleCount %u is not supported for format '%s' on this device.",
+        SampleCount, getFormatName(Fmt).data());
+
+  D3D12_FEATURE_DATA_FORMAT_SUPPORT FmtSupport = {};
+  FmtSupport.Format = DXFmt;
+  if (auto Err = HR::toError(
+          Device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &FmtSupport,
+                                      sizeof(FmtSupport)),
+          "Failed to query format support."))
+    return Err;
+
+  if (IsDepthStencil) {
+    if ((FmtSupport.Support1 & D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL) == 0)
+      return llvm::createStringError(
+          std::errc::not_supported,
+          "Format '%s' cannot be used as a depth-stencil attachment on this "
+          "device.",
+          getFormatName(Fmt).data());
+  } else {
+    if ((FmtSupport.Support1 &
+         D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET) == 0)
+      return llvm::createStringError(
+          std::errc::not_supported,
+          "Format '%s' cannot be used as a multisampled render target on this "
+          "device.",
+          getFormatName(Fmt).data());
+    if ((FmtSupport.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE) == 0)
+      return llvm::createStringError(
+          std::errc::not_supported,
+          "Render-target format '%s' does not support multisample resolve on "
+          "this device.",
+          getFormatName(Fmt).data());
+  }
+
+  return llvm::Error::success();
+}
+
+static llvm::Error validateDXRasterSampleCount(ID3D12DeviceX *Device,
+                                               uint32_t SampleCount,
+                                               llvm::ArrayRef<Format> RTFormats,
+                                               std::optional<Format> DSFormat) {
+  if (auto Err = validateSampleCount(SampleCount, "Pipeline SampleCount"))
+    return Err;
+  for (const Format F : RTFormats)
+    if (auto Err = validateDXFormatSampleCount(Device, F, SampleCount,
+                                               /*IsDepthStencil=*/false))
+      return Err;
+  if (DSFormat)
+    if (auto Err = validateDXFormatSampleCount(Device, *DSFormat, SampleCount,
+                                               /*IsDepthStencil=*/true))
+      return Err;
+  return llvm::Error::success();
+}
+
+static D3D12_SRV_DIMENSION getDXSRVDimension(const TextureCreateDesc &Desc) {
+  switch (Desc.Dim) {
+  case ResourceDimension::Dim1D:
+    return Desc.IsArray ? D3D12_SRV_DIMENSION_TEXTURE1DARRAY
+                        : D3D12_SRV_DIMENSION_TEXTURE1D;
+  case ResourceDimension::Dim2D:
+    if (Desc.SampleCount > 1)
+      return Desc.IsArray ? D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY
+                          : D3D12_SRV_DIMENSION_TEXTURE2DMS;
+    return Desc.IsArray ? D3D12_SRV_DIMENSION_TEXTURE2DARRAY
+                        : D3D12_SRV_DIMENSION_TEXTURE2D;
+  case ResourceDimension::Dim3D:
+    // 3D textures cannot be arrays.
+    return D3D12_SRV_DIMENSION_TEXTURE3D;
+  case ResourceDimension::Cube:
+    return Desc.IsArray ? D3D12_SRV_DIMENSION_TEXTURECUBEARRAY
+                        : D3D12_SRV_DIMENSION_TEXTURECUBE;
+  }
+  llvm_unreachable("All texture dimensions handled");
+}
+
+static D3D12_UAV_DIMENSION getDXUAVDimension(const TextureCreateDesc &Desc) {
+  switch (Desc.Dim) {
+  case ResourceDimension::Dim1D:
+    return Desc.IsArray ? D3D12_UAV_DIMENSION_TEXTURE1DARRAY
+                        : D3D12_UAV_DIMENSION_TEXTURE1D;
+  case ResourceDimension::Dim2D:
+    return Desc.IsArray ? D3D12_UAV_DIMENSION_TEXTURE2DARRAY
+                        : D3D12_UAV_DIMENSION_TEXTURE2D;
+  case ResourceDimension::Dim3D:
+    // 3D textures cannot be arrays.
+    return D3D12_UAV_DIMENSION_TEXTURE3D;
+  case ResourceDimension::Cube:
+    llvm_unreachable("Texture cubes cannot be used as a UAV");
+  }
+  llvm_unreachable("All texture dimensions handled");
+}
+
 static D3D12_PRIMITIVE_TOPOLOGY_TYPE
 getDXPrimitiveTopologyType(PrimitiveTopology Topology) {
   switch (Topology) {
@@ -139,6 +288,121 @@ getDXPrimitiveTopology(PrimitiveTopology Topology,
     return D3D_PRIMITIVE_TOPOLOGY_LINELIST;
   }
   llvm_unreachable("All PrimitiveTopology cases handled");
+}
+
+static llvm::Expected<D3D12_SHADING_RATE>
+getDXShadingRate(ID3D12Device *Device, FragmentShadingRate Rate) {
+  D3D12_SHADING_RATE DXRate;
+  switch (Rate) {
+  case FragmentShadingRate::Rate1x1:
+    return D3D12_SHADING_RATE_1X1;
+  case FragmentShadingRate::Rate1x2:
+    DXRate = D3D12_SHADING_RATE_1X2;
+    break;
+  case FragmentShadingRate::Rate2x1:
+    DXRate = D3D12_SHADING_RATE_2X1;
+    break;
+  case FragmentShadingRate::Rate2x2:
+    DXRate = D3D12_SHADING_RATE_2X2;
+    break;
+  case FragmentShadingRate::Rate2x4:
+    DXRate = D3D12_SHADING_RATE_2X4;
+    break;
+  case FragmentShadingRate::Rate4x2:
+    DXRate = D3D12_SHADING_RATE_4X2;
+    break;
+  case FragmentShadingRate::Rate4x4:
+    DXRate = D3D12_SHADING_RATE_4X4;
+    break;
+  }
+
+  D3D12_FEATURE_DATA_D3D12_OPTIONS6 Options6{};
+  if (FAILED(Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6,
+                                         &Options6, sizeof(Options6))) ||
+      Options6.VariableShadingRateTier ==
+          D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED)
+    return llvm::createStringError(
+        std::errc::not_supported,
+        "The DirectX device does not support variable-rate shading.");
+
+  if (!Options6.AdditionalShadingRatesSupported &&
+      (Rate == FragmentShadingRate::Rate2x4 ||
+       Rate == FragmentShadingRate::Rate4x2 ||
+       Rate == FragmentShadingRate::Rate4x4))
+    return llvm::createStringError(
+        std::errc::not_supported, "The requested DirectX shading rate requires "
+                                  "AdditionalShadingRatesSupported.");
+
+  return DXRate;
+}
+
+static D3D12_FILTER getDXFilterMode(FilterMode MinFilter, FilterMode MagFilter,
+                                    bool IsComparison) {
+  if (IsComparison) {
+    if (MinFilter == FilterMode::Nearest)
+      return MagFilter == FilterMode::Nearest
+                 ? D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT
+                 : D3D12_FILTER_COMPARISON_MIN_POINT_MAG_LINEAR_MIP_POINT;
+
+    return MagFilter == FilterMode::Nearest
+               ? D3D12_FILTER_COMPARISON_MIN_LINEAR_MAG_MIP_POINT
+               : D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
+  }
+  if (MinFilter == FilterMode::Nearest)
+    return MagFilter == FilterMode::Nearest
+               ? D3D12_FILTER_MIN_MAG_MIP_POINT
+               : D3D12_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT;
+
+  return MagFilter == FilterMode::Nearest
+             ? D3D12_FILTER_MIN_LINEAR_MAG_MIP_POINT
+             : D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+}
+
+static D3D12_TEXTURE_ADDRESS_MODE getDXTextureAddressMode(AddressMode Mode) {
+  switch (Mode) {
+  case AddressMode::Clamp:
+    return D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+  case AddressMode::Repeat:
+    return D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+  case AddressMode::Mirror:
+    return D3D12_TEXTURE_ADDRESS_MODE_MIRROR;
+  case AddressMode::Border:
+    return D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+  case AddressMode::MirrorOnce:
+    return D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE;
+  }
+  llvm_unreachable("All cases handled.");
+}
+
+static D3D12_COMPARISON_FUNC getDXComparisonFunc(CompareFunction ComparisonOp) {
+  switch (ComparisonOp) {
+  case CompareFunction::Never:
+    return D3D12_COMPARISON_FUNC_NEVER;
+  case CompareFunction::Less:
+    return D3D12_COMPARISON_FUNC_LESS;
+  case CompareFunction::Equal:
+    return D3D12_COMPARISON_FUNC_EQUAL;
+  case CompareFunction::LessEqual:
+    return D3D12_COMPARISON_FUNC_LESS_EQUAL;
+  case CompareFunction::Greater:
+    return D3D12_COMPARISON_FUNC_GREATER;
+  case CompareFunction::NotEqual:
+    return D3D12_COMPARISON_FUNC_NOT_EQUAL;
+  case CompareFunction::GreaterEqual:
+    return D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+  case CompareFunction::Always:
+    return D3D12_COMPARISON_FUNC_ALWAYS;
+  }
+  llvm_unreachable("All cases handled.");
+}
+
+static D3D12_DEPTH_STENCIL_DESC
+getDXDepthStencilState(const StencilState &Stencil) {
+  CD3DX12_DEPTH_STENCIL_DESC Desc(D3D12_DEFAULT);
+  Desc.StencilEnable = Stencil.Enabled;
+  Desc.FrontFace.StencilFunc = getDXComparisonFunc(Stencil.ComparisonOp);
+  Desc.BackFace = Desc.FrontFace;
+  return Desc;
 }
 
 namespace {
@@ -243,10 +507,47 @@ public:
   }
 };
 
+class DXSampler : public offloadtest::Sampler {
+public:
+  D3D12_CPU_DESCRIPTOR_HANDLE Handle = {};
+  std::string Name;
+  SamplerCreateDesc Desc;
+
+  DXSampler(llvm::StringRef Name, SamplerCreateDesc Desc,
+            D3D12_CPU_DESCRIPTOR_HANDLE Handle)
+      : offloadtest::Sampler(GPUAPI::DirectX), Handle(Handle), Name(Name),
+        Desc(Desc) {}
+
+  const SamplerCreateDesc &getDesc() const override { return Desc; }
+
+  static bool classof(const offloadtest::Sampler *S) {
+    return S->getAPI() == GPUAPI::DirectX;
+  }
+};
+
+enum class RootParameterType : uint32_t {
+  DescriptorTable = 0,
+  SamplerTable,
+  Constant,
+  CBV,
+  SRV,
+  UAV,
+};
+
+struct RootSignatureLayout {
+  RootParameterType ParameterType : 3;
+  uint32_t Count : 29;
+
+  RootSignatureLayout(RootParameterType ParameterType, uint32_t Count)
+      : ParameterType(ParameterType), Count(Count) {}
+  RootSignatureLayout() = delete;
+};
+
 class DXPipelineState : public offloadtest::PipelineState {
 public:
   std::string Name;
   ComPtr<ID3D12RootSignature> RootSig;
+  llvm::SmallVector<RootSignatureLayout> Layout;
   ComPtr<ID3D12PipelineState> PSO;
   // Only set for graphics pipelines.
   std::optional<D3D_PRIMITIVE_TOPOLOGY> Topology;
@@ -254,13 +555,17 @@ public:
   // code to safely downcast to DXRayTracingPipelineState (parallel to
   // VulkanPipelineState::IsRayTracing).
   bool IsRayTracing = false;
+  D3D12_SHADING_RATE ShadingRate = D3D12_SHADING_RATE_1X1;
 
   DXPipelineState(llvm::StringRef Name, ComPtr<ID3D12RootSignature> RootSig,
+                  llvm::SmallVector<RootSignatureLayout> Layout,
                   ComPtr<ID3D12PipelineState> PSO,
                   std::optional<D3D_PRIMITIVE_TOPOLOGY> Topology,
-                  bool IsRT = false)
+                  bool IsRT = false,
+                  D3D12_SHADING_RATE ShadingRate = D3D12_SHADING_RATE_1X1)
       : offloadtest::PipelineState(GPUAPI::DirectX), Name(Name),
-        RootSig(RootSig), PSO(PSO), Topology(Topology), IsRayTracing(IsRT) {}
+        RootSig(RootSig), Layout(std::move(Layout)), PSO(PSO),
+        Topology(Topology), IsRayTracing(IsRT), ShadingRate(ShadingRate) {}
 
   static bool classof(const offloadtest::PipelineState *B) {
     return B->getAPI() == GPUAPI::DirectX;
@@ -279,9 +584,11 @@ public:
 
   DXRayTracingPipelineState(llvm::StringRef Name,
                             ComPtr<ID3D12RootSignature> RootSig,
+                            llvm::SmallVector<RootSignatureLayout> Layout,
                             ComPtr<ID3D12StateObject> SO,
                             ComPtr<ID3D12StateObjectProperties> Props)
-      : DXPipelineState(Name, RootSig, /*PSO=*/nullptr, std::nullopt,
+      : DXPipelineState(Name, RootSig, std::move(Layout), /*PSO=*/nullptr,
+                        std::nullopt,
                         /*IsRT=*/true),
         StateObject(SO), Properties(Props) {}
 
@@ -706,7 +1013,7 @@ class DXComputeEncoder : public offloadtest::ComputeEncoder {
   }
 
 public:
-  DXComputeEncoder(DXCommandBuffer &CB)
+  explicit DXComputeEncoder(DXCommandBuffer &CB)
       : ComputeEncoder(GPUAPI::DirectX), CB(CB) {}
 
   ~DXComputeEncoder() override { endEncoding(); }
@@ -789,15 +1096,20 @@ public:
                                D3D12_RESOURCE_STATE_COPY_DEST);
     CB.flushBarrier();
 
-    const uint32_t ElementSize = getFormatSizeInBytes(DXDst.Desc.Fmt);
-    const D3D12_PLACED_SUBRESOURCE_FOOTPRINT Footprint{
-        0,
-        CD3DX12_SUBRESOURCE_FOOTPRINT(
-            getDXGIFormat(DXDst.Desc.Fmt), DXDst.Desc.Width, DXDst.Desc.Height,
-            1, getAlignedTexturePitch(DXDst.Desc.Width, ElementSize))};
-    const CD3DX12_TEXTURE_COPY_LOCATION DstLoc(DXDst.Resource.Get(), 0);
-    const CD3DX12_TEXTURE_COPY_LOCATION SrcLoc(DXSrc.Buffer.Get(), Footprint);
-    CB.CmdList->CopyTextureRegion(&DstLoc, 0, 0, 0, &SrcLoc, nullptr);
+    const D3D12_RESOURCE_DESC TexDesc = DXDst.Resource->GetDesc();
+    const uint32_t NumSubresources = DXDst.Desc.getSubresourceCount();
+    llvm::SmallVector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> Layouts(
+        NumSubresources);
+    ComPtr<ID3D12DeviceX> Device;
+    DXDst.Resource->GetDevice(IID_PPV_ARGS(&Device));
+    Device->GetCopyableFootprints(&TexDesc, 0, NumSubresources, 0,
+                                  Layouts.data(), nullptr, nullptr, nullptr);
+    for (uint32_t Sub = 0; Sub < NumSubresources; ++Sub) {
+      const CD3DX12_TEXTURE_COPY_LOCATION DstLoc(DXDst.Resource.Get(), Sub);
+      const CD3DX12_TEXTURE_COPY_LOCATION SrcLoc(DXSrc.Buffer.Get(),
+                                                 Layouts[Sub]);
+      CB.CmdList->CopyTextureRegion(&DstLoc, 0, 0, 0, &SrcLoc, nullptr);
+    }
 
     if (DXSrc.PreferredState != D3D12_RESOURCE_STATE_COPY_SOURCE)
       CB.addResourceTransition(DXSrc.Buffer.Get(),
@@ -859,15 +1171,23 @@ public:
 
     CB.flushBarrier();
 
-    const uint32_t ElementSize = getFormatSizeInBytes(DXSrc.Desc.Fmt);
-    const D3D12_PLACED_SUBRESOURCE_FOOTPRINT Footprint{
-        0,
-        CD3DX12_SUBRESOURCE_FOOTPRINT(
-            getDXGIFormat(DXSrc.Desc.Fmt), DXSrc.Desc.Width, DXSrc.Desc.Height,
-            1, getAlignedTexturePitch(DXSrc.Desc.Width, ElementSize))};
-    const CD3DX12_TEXTURE_COPY_LOCATION DstLoc(DXDst.Buffer.Get(), Footprint);
-    const CD3DX12_TEXTURE_COPY_LOCATION SrcLoc(DXSrc.Resource.Get(), 0);
-    CB.CmdList->CopyTextureRegion(&DstLoc, 0, 0, 0, &SrcLoc, nullptr);
+    // Read back every subresource into the destination buffer using the same
+    // footprints the upload path uses, so the readback is laid out exactly
+    // like getTextureUploadLayout() describes.
+    const D3D12_RESOURCE_DESC TexDesc = DXSrc.Resource->GetDesc();
+    const uint32_t NumSubresources = DXSrc.Desc.getSubresourceCount();
+    llvm::SmallVector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> Layouts(
+        NumSubresources);
+    ComPtr<ID3D12DeviceX> Device;
+    DXSrc.Resource->GetDevice(IID_PPV_ARGS(&Device));
+    Device->GetCopyableFootprints(&TexDesc, 0, NumSubresources, 0,
+                                  Layouts.data(), nullptr, nullptr, nullptr);
+    for (uint32_t Sub = 0; Sub < NumSubresources; ++Sub) {
+      const CD3DX12_TEXTURE_COPY_LOCATION DstLoc(DXDst.Buffer.Get(),
+                                                 Layouts[Sub]);
+      const CD3DX12_TEXTURE_COPY_LOCATION SrcLoc(DXSrc.Resource.Get(), Sub);
+      CB.CmdList->CopyTextureRegion(&DstLoc, 0, 0, 0, &SrcLoc, nullptr);
+    }
 
     if (DXSrc.PreferredState != D3D12_RESOURCE_STATE_COPY_SOURCE)
       CB.addResourceTransition(DXSrc.Resource.Get(),
@@ -879,6 +1199,39 @@ public:
                                D3D12_RESOURCE_STATE_COPY_DEST,
                                DXDst.PreferredState);
 
+    return llvm::Error::success();
+  }
+
+  llvm::Error resolveTexture(Texture &Src, Texture &Dst) override {
+    if (auto Err = validateResolve(Src, Dst))
+      return Err;
+
+    auto &DXSrc = llvm::cast<DXTexture>(Src);
+    auto &DXDst = llvm::cast<DXTexture>(Dst);
+
+    if (DXSrc.PreferredState != D3D12_RESOURCE_STATE_RESOLVE_SOURCE)
+      CB.addResourceTransition(DXSrc.Resource.Get(), DXSrc.PreferredState,
+                               D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+    if (DXDst.PreferredState != D3D12_RESOURCE_STATE_RESOLVE_DEST)
+      CB.addResourceTransition(DXDst.Resource.Get(), DXDst.PreferredState,
+                               D3D12_RESOURCE_STATE_RESOLVE_DEST);
+
+    CB.flushBarrier();
+
+    CB.CmdList->ResolveSubresource(DXDst.Resource.Get(), 0,
+                                   DXSrc.Resource.Get(), 0,
+                                   getDXGIFormat(DXSrc.Desc.Fmt));
+
+    if (DXSrc.PreferredState != D3D12_RESOURCE_STATE_RESOLVE_SOURCE)
+      CB.addResourceTransition(DXSrc.Resource.Get(),
+                               D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+                               DXSrc.PreferredState);
+    if (DXDst.PreferredState != D3D12_RESOURCE_STATE_RESOLVE_DEST)
+      CB.addResourceTransition(DXDst.Resource.Get(),
+                               D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                               DXDst.PreferredState);
+
+    CB.flushBarrier();
     return llvm::Error::success();
   }
 
@@ -915,6 +1268,7 @@ class DXRenderEncoder : public offloadtest::RenderEncoder {
   // Encoder contract: viewport and scissor must both be set before draw().
   bool ViewportSet = false;
   bool ScissorSet = false;
+  bool NonDefaultShadingRateSet = false;
 
   llvm::Error bindCommonDrawState(const offloadtest::PipelineState &PSO) {
     if (!ViewportSet)
@@ -931,6 +1285,13 @@ class DXRenderEncoder : public offloadtest::RenderEncoder {
     // topology; only bind one when the pipeline actually has one.
     if (DXPSO.Topology)
       CB.CmdList->IASetPrimitiveTopology(*DXPSO.Topology);
+    if (DXPSO.ShadingRate != D3D12_SHADING_RATE_1X1) {
+      CB.CmdList->RSSetShadingRate(DXPSO.ShadingRate, nullptr);
+      NonDefaultShadingRateSet = true;
+    } else if (NonDefaultShadingRateSet) {
+      CB.CmdList->RSSetShadingRate(D3D12_SHADING_RATE_1X1, nullptr);
+      NonDefaultShadingRateSet = false;
+    }
     return llvm::Error::success();
   }
 
@@ -954,23 +1315,29 @@ public:
   void popDebugGroup() override {}
   void insertDebugSignpost(llvm::StringRef Label) override {}
 
-  void setViewport(const offloadtest::Viewport &VP) override {
-    D3D12_VIEWPORT DXVP = {};
-    DXVP.TopLeftX = VP.X;
-    DXVP.TopLeftY = VP.Y;
-    DXVP.Width = VP.Width;
-    DXVP.Height = VP.Height;
-    DXVP.MinDepth = VP.MinDepth;
-    DXVP.MaxDepth = VP.MaxDepth;
-    CB.CmdList->RSSetViewports(1, &DXVP);
+  void setViewports(llvm::ArrayRef<offloadtest::Viewport> VPs) override {
+    assert(!VPs.empty() && "At least one viewport is required.");
+    assert(VPs.size() <= offloadtest::MaxViewports &&
+           "Viewport count exceeds D3D12's per-pipeline limit.");
+    llvm::SmallVector<D3D12_VIEWPORT, offloadtest::MaxViewports> DXVPs;
+    for (const offloadtest::Viewport &VP : VPs)
+      DXVPs.push_back(
+          {VP.X, VP.Y, VP.Width, VP.Height, VP.MinDepth, VP.MaxDepth});
+    CB.CmdList->RSSetViewports(static_cast<UINT>(DXVPs.size()), DXVPs.data());
     ViewportSet = true;
   }
 
-  void setScissor(const offloadtest::ScissorRect &Rect) override {
-    const D3D12_RECT DXRect = {Rect.X, Rect.Y,
-                               static_cast<LONG>(Rect.X + Rect.Width),
-                               static_cast<LONG>(Rect.Y + Rect.Height)};
-    CB.CmdList->RSSetScissorRects(1, &DXRect);
+  void setScissors(llvm::ArrayRef<offloadtest::ScissorRect> Rects) override {
+    assert(!Rects.empty() && "At least one scissor rectangle is required.");
+    assert(Rects.size() <= offloadtest::MaxViewports &&
+           "Scissor count exceeds D3D12's per-pipeline limit.");
+    llvm::SmallVector<D3D12_RECT, offloadtest::MaxViewports> DXRects;
+    for (const offloadtest::ScissorRect &Rect : Rects)
+      DXRects.push_back(D3D12_RECT{Rect.X, Rect.Y,
+                                   static_cast<LONG>(Rect.X + Rect.Width),
+                                   static_cast<LONG>(Rect.Y + Rect.Height)});
+    CB.CmdList->RSSetScissorRects(static_cast<UINT>(DXRects.size()),
+                                  DXRects.data());
     ScissorSet = true;
   }
 
@@ -1013,6 +1380,9 @@ public:
 
 protected:
   void endEncodingImpl() override {
+    if (NonDefaultShadingRateSet)
+      CB.CmdList->RSSetShadingRate(D3D12_SHADING_RATE_1X1, nullptr);
+
     // State transitions
     for (offloadtest::Texture *Tex : Desc.ColorAttachments) {
       auto &DXTex = llvm::cast<DXTexture>(*Tex);
@@ -1042,15 +1412,18 @@ public:
   DescriptorAllocator RTVAllocator;
   DescriptorAllocator DSVAllocator;
   DescriptorAllocator CSUAllocator;
+  DescriptorAllocator SamplerAllocator;
 
   DXDevice(ComPtr<IDXCoreAdapter> A, ComPtr<ID3D12DeviceX> D, DXQueue Q,
            DescriptorAllocator RTVAllocator, DescriptorAllocator DSVAllocator,
-           DescriptorAllocator CSUAllocator, std::string Desc,
+           DescriptorAllocator CSUAllocator,
+           DescriptorAllocator SamplerAllocator, std::string Desc,
            std::string DriverVer)
       : Adapter(A), Device(D), GraphicsQueue(std::move(Q)),
         RTVAllocator(std::move(RTVAllocator)),
         DSVAllocator(std::move(DSVAllocator)),
-        CSUAllocator(std::move(CSUAllocator)) {
+        CSUAllocator(std::move(CSUAllocator)),
+        SamplerAllocator(std::move(SamplerAllocator)) {
     Description = std::move(Desc);
     DriverVersion = std::move(DriverVer);
     DriverName = "DirectX";
@@ -1092,9 +1465,10 @@ public:
 
   Queue &getGraphicsQueue() override { return GraphicsQueue; }
 
-  llvm::Error
-  createRootSignatureFromShader(llvm::StringRef, const ShaderContainer &Shader,
-                                ComPtr<ID3D12RootSignature> &OutRootSignature) {
+  llvm::Error createRootSignatureFromShader(
+      llvm::StringRef Name, const ShaderContainer &Shader,
+      ComPtr<ID3D12RootSignature> &OutRootSignature,
+      llvm::SmallVectorImpl<RootSignatureLayout> &Layout) {
     // Try pulling a root signature from the DXIL first
     auto ExContainer =
         llvm::object::DXContainer::create(Shader.Shader->getMemBufferRef());
@@ -1114,14 +1488,71 @@ public:
                                           IID_PPV_ARGS(&OutRootSignature)),
               "Failed to create root signature."))
         return Err;
+
+      const std::wstring WStr(Name.begin(), Name.end());
+      OutRootSignature->SetName(WStr.c_str());
+
+      // Deserialize the root signature to determine how we need to bind
+      // descriptor tables
+      ComPtr<ID3D12VersionedRootSignatureDeserializer> Deserializer;
+      if (auto Err = HR::toError(
+              D3D12CreateVersionedRootSignatureDeserializer(
+                  Binary.data(), Binary.size(), IID_PPV_ARGS(&Deserializer)),
+              "Failed to create Root Signature Deserializer"))
+        return Err;
+
+      const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *RootSigDesc = nullptr;
+      if (auto Err =
+              HR::toError(Deserializer->GetRootSignatureDescAtVersion(
+                              D3D_ROOT_SIGNATURE_VERSION_1, &RootSigDesc),
+                          "Failed to deseralize root signature"))
+        return Err;
+
+      for (uint32_t I = 0; I < RootSigDesc->Desc_1_0.NumParameters; ++I) {
+        const D3D12_ROOT_PARAMETER &Parameter =
+            RootSigDesc->Desc_1_0.pParameters[I];
+        switch (Parameter.ParameterType) {
+        case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE: {
+          uint32_t DescriptorCount = 0;
+          for (uint32_t I = 0;
+               I < Parameter.DescriptorTable.NumDescriptorRanges; ++I)
+            DescriptorCount +=
+                Parameter.DescriptorTable.pDescriptorRanges[I].NumDescriptors;
+
+          if (Parameter.DescriptorTable.NumDescriptorRanges > 0 &&
+              Parameter.DescriptorTable.pDescriptorRanges[0].RangeType ==
+                  D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)
+            Layout.push_back(RootSignatureLayout(
+                RootParameterType::SamplerTable, DescriptorCount));
+          else
+            Layout.push_back(RootSignatureLayout(
+                RootParameterType::DescriptorTable, DescriptorCount));
+          break;
+        }
+        case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
+          Layout.push_back(RootSignatureLayout(
+              RootParameterType::Constant, Parameter.Constants.Num32BitValues));
+          break;
+        case D3D12_ROOT_PARAMETER_TYPE_CBV:
+          Layout.push_back(RootSignatureLayout(RootParameterType::CBV, 1));
+          break;
+        case D3D12_ROOT_PARAMETER_TYPE_SRV:
+          Layout.push_back(RootSignatureLayout(RootParameterType::SRV, 1));
+          break;
+        case D3D12_ROOT_PARAMETER_TYPE_UAV:
+          Layout.push_back(RootSignatureLayout(RootParameterType::UAV, 1));
+          break;
+        }
+      }
     }
 
     return llvm::Error::success();
   }
 
   llvm::Error createRootSignatureFromBindingsDesc(
-      llvm::StringRef, const BindingsDesc &BndDesc, bool IsGraphics,
-      ComPtr<ID3D12RootSignature> &OutRootSignature) {
+      llvm::StringRef Name, const BindingsDesc &BndDesc, bool IsGraphics,
+      ComPtr<ID3D12RootSignature> &OutRootSignature,
+      llvm::SmallVectorImpl<RootSignatureLayout> &Layout) {
     uint32_t DescriptorCount = 0;
     for (auto &D : BndDesc.DescriptorSetDescs)
       DescriptorCount += D.ResourceBindings.size();
@@ -1130,11 +1561,23 @@ public:
     const std::unique_ptr<D3D12_DESCRIPTOR_RANGE[]> Ranges(
         new D3D12_DESCRIPTOR_RANGE[DescriptorCount]);
     uint32_t RangeIdx = 0;
+    bool HasDynIndexedBufferHeap = false;
+    bool HasDynIndexedSamplerHeap = false;
     for (const auto &Set : BndDesc.DescriptorSetDescs) {
       uint32_t DescriptorIdx = 0;
       const uint32_t StartRangeIdx = RangeIdx;
       for (const auto &Binding : Set.ResourceBindings) {
-        switch (getDescriptorKind(Binding.Kind)) {
+        const DescriptorKind Kind = getDescriptorKind(Binding.Kind);
+        if (Kind == DescriptorKind::SAMPLER)
+          continue;
+
+        // Dynamic resources do not have register bindings.
+        if (Binding.HeapIndex) {
+          HasDynIndexedBufferHeap = true;
+          continue;
+        }
+
+        switch (Kind) {
         case DescriptorKind::SRV:
           Ranges.get()[RangeIdx].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
           break;
@@ -1145,30 +1588,82 @@ public:
           Ranges.get()[RangeIdx].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
           break;
         case DescriptorKind::SAMPLER:
-          llvm_unreachable("Not implemented yet."); // Requires a separate heap
+          llvm_unreachable("Sampler should have been filtered out.");
+          break;
         }
         Ranges.get()[RangeIdx].NumDescriptors = Binding.DescriptorCount;
-        Ranges.get()[RangeIdx].BaseShaderRegister = Binding.DXBinding.Register;
-        Ranges.get()[RangeIdx].RegisterSpace = Binding.DXBinding.Space;
+        assert(Binding.DXBinding.has_value() &&
+               "DXBinding must not be null when HeapIndex is not set.");
+        Ranges.get()[RangeIdx].BaseShaderRegister = Binding.DXBinding->Register;
+        Ranges.get()[RangeIdx].RegisterSpace = Binding.DXBinding->Space;
         Ranges.get()[RangeIdx].OffsetInDescriptorsFromTableStart =
             DescriptorIdx;
         RangeIdx++;
         DescriptorIdx += Binding.DescriptorCount;
       }
-      RootParams.push_back(D3D12_ROOT_PARAMETER{
-          D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-          {D3D12_ROOT_DESCRIPTOR_TABLE{
-              static_cast<uint32_t>(Set.ResourceBindings.size()),
-              &Ranges.get()[StartRangeIdx]}},
-          D3D12_SHADER_VISIBILITY_ALL});
+      const uint32_t RangeCount =
+          static_cast<uint32_t>(RangeIdx - StartRangeIdx);
+      if (RangeCount > 0) {
+        RootParams.push_back(
+            D3D12_ROOT_PARAMETER{D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                                 {D3D12_ROOT_DESCRIPTOR_TABLE{
+                                     RangeCount, &Ranges.get()[StartRangeIdx]}},
+                                 D3D12_SHADER_VISIBILITY_ALL});
+        Layout.push_back(RootSignatureLayout(RootParameterType::DescriptorTable,
+                                             DescriptorIdx));
+      }
+
+      uint32_t SamplerDescriptorIdx = 0;
+      const uint32_t SamplerStartRangeIdx = RangeIdx;
+      for (const auto &Binding : Set.ResourceBindings) {
+        const DescriptorKind Kind = getDescriptorKind(Binding.Kind);
+        if (Kind != DescriptorKind::SAMPLER)
+          continue;
+
+        // Dynamic resources do not have register bindings.
+        if (Binding.HeapIndex) {
+          HasDynIndexedSamplerHeap = true;
+          continue;
+        }
+
+        Ranges.get()[RangeIdx].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+        Ranges.get()[RangeIdx].NumDescriptors = Binding.DescriptorCount;
+        assert(Binding.DXBinding.has_value() &&
+               "DXBinding must not be null when HeapIndex is not set.");
+        Ranges.get()[RangeIdx].BaseShaderRegister = Binding.DXBinding->Register;
+        Ranges.get()[RangeIdx].RegisterSpace = Binding.DXBinding->Space;
+        Ranges.get()[RangeIdx].OffsetInDescriptorsFromTableStart =
+            SamplerDescriptorIdx;
+
+        RangeIdx++;
+        SamplerDescriptorIdx += Binding.DescriptorCount;
+      }
+
+      const uint32_t SamplerRangeCount =
+          static_cast<uint32_t>(RangeIdx - SamplerStartRangeIdx);
+      if (SamplerRangeCount > 0) {
+        RootParams.push_back(D3D12_ROOT_PARAMETER{
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            {D3D12_ROOT_DESCRIPTOR_TABLE{
+                static_cast<uint32_t>(RangeIdx - SamplerStartRangeIdx),
+                &Ranges.get()[SamplerStartRangeIdx]}},
+            D3D12_SHADER_VISIBILITY_ALL});
+        Layout.push_back(RootSignatureLayout(RootParameterType::SamplerTable,
+                                             SamplerDescriptorIdx));
+      }
     }
+
+    D3D12_ROOT_SIGNATURE_FLAGS Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    if (IsGraphics)
+      Flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    if (HasDynIndexedBufferHeap)
+      Flags |= D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+    if (HasDynIndexedSamplerHeap)
+      Flags |= D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
 
     CD3DX12_ROOT_SIGNATURE_DESC Desc;
     Desc.Init(static_cast<uint32_t>(RootParams.size()), RootParams.data(), 0,
-              nullptr,
-              IsGraphics
-                  ? D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
-                  : D3D12_ROOT_SIGNATURE_FLAG_NONE);
+              nullptr, Flags);
 
     ComPtr<ID3DBlob> Signature;
     ComPtr<ID3DBlob> Error;
@@ -1191,32 +1686,37 @@ public:
             "Failed to create root signature."))
       return Err;
 
+    const std::wstring WStr(Name.begin(), Name.end());
+    OutRootSignature->SetName(WStr.c_str());
+
     return llvm::Error::success();
   }
 
   llvm::Error
   createRootSignature(llvm::StringRef Name, const BindingsDesc &BndDesc,
                       const ShaderContainer &Shader, bool IsGraphics,
-                      ComPtr<ID3D12RootSignature> &OutRootSignature) {
+                      ComPtr<ID3D12RootSignature> &OutRootSignature,
+                      llvm::SmallVectorImpl<RootSignatureLayout> &Layout) {
     assert(OutRootSignature.Get() == nullptr);
 
-    if (auto Err =
-            createRootSignatureFromShader(Name, Shader, OutRootSignature))
+    if (auto Err = createRootSignatureFromShader(Name, Shader, OutRootSignature,
+                                                 Layout))
       return Err;
 
     if (OutRootSignature.Get() != nullptr)
       return llvm::Error::success();
 
     return createRootSignatureFromBindingsDesc(Name, BndDesc, IsGraphics,
-                                               OutRootSignature);
+                                               OutRootSignature, Layout);
   }
 
   llvm::Expected<std::unique_ptr<PipelineState>>
   createPipelineCs(llvm::StringRef Name, const BindingsDesc &BndDesc,
                    ShaderContainer CS) override {
     ComPtr<ID3D12RootSignature> RootSig;
+    llvm::SmallVector<RootSignatureLayout> Layout;
     if (auto Err = createRootSignature(Name, BndDesc, CS,
-                                       /*IsGraphics=*/false, RootSig))
+                                       /*IsGraphics=*/false, RootSig, Layout))
       return Err;
 
     auto DXIL = CS.Shader->getBuffer();
@@ -1236,7 +1736,8 @@ public:
             "Failed to create PSO."))
       return Err;
 
-    return std::make_unique<DXPipelineState>(Name, RootSig, PSO, std::nullopt);
+    return std::make_unique<DXPipelineState>(Name, RootSig, std::move(Layout),
+                                             PSO, std::nullopt);
   }
 
   llvm::Expected<std::unique_ptr<PipelineState>>
@@ -1245,9 +1746,17 @@ public:
       const TraditionalRasterPipelineCreateDesc &Desc) override {
     assert(Desc.RTFormats.size() <= 8);
 
+    auto ShadingRateOrErr = getDXShadingRate(Device.Get(), Desc.ShadingRate);
+    if (!ShadingRateOrErr)
+      return ShadingRateOrErr.takeError();
+    if (auto Err = validateDXRasterSampleCount(Device.Get(), Desc.SampleCount,
+                                               Desc.RTFormats, Desc.DSFormat))
+      return Err;
+
     ComPtr<ID3D12RootSignature> RootSig;
+    llvm::SmallVector<RootSignatureLayout> Layout;
     if (auto Err = createRootSignature(Name, BndDesc, Desc.VS,
-                                       /*IsGraphics=*/true, RootSig))
+                                       /*IsGraphics=*/true, RootSig, Layout))
       return Err;
 
     std::vector<D3D12_INPUT_ELEMENT_DESC> DXInputLayout;
@@ -1291,10 +1800,7 @@ public:
     PSODesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
     PSODesc.RasterizerState.FrontCounterClockwise = TRUE;
     PSODesc.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
-    PSODesc.DepthStencilState.DepthEnable = true;
-    PSODesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
-    PSODesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
-    PSODesc.DepthStencilState.StencilEnable = false;
+    PSODesc.DepthStencilState = getDXDepthStencilState(Desc.Stencil);
     PSODesc.SampleMask = UINT_MAX;
     PSODesc.PrimitiveTopologyType = getDXPrimitiveTopologyType(Desc.Topology);
     PSODesc.NumRenderTargets = static_cast<UINT>(Desc.RTFormats.size());
@@ -1302,7 +1808,7 @@ public:
       PSODesc.DSVFormat = getDXGIFormat(*Desc.DSFormat);
     for (size_t I = 0; I < Desc.RTFormats.size(); ++I)
       PSODesc.RTVFormats[I] = getDXGIFormat(Desc.RTFormats[I]);
-    PSODesc.SampleDesc.Count = 1;
+    PSODesc.SampleDesc.Count = Desc.SampleCount;
 
     ComPtr<ID3D12PipelineState> PSO;
     if (auto Err = HR::toError(
@@ -1311,8 +1817,9 @@ public:
       return Err;
 
     return std::make_unique<DXPipelineState>(
-        Name, RootSig, PSO,
-        getDXPrimitiveTopology(Desc.Topology, Desc.PatchControlPoints));
+        Name, RootSig, std::move(Layout), PSO,
+        getDXPrimitiveTopology(Desc.Topology, Desc.PatchControlPoints),
+        /*IsRT=*/false, *ShadingRateOrErr);
   }
 
   llvm::Expected<std::unique_ptr<PipelineState>> createMeshShaderRasterPipeline(
@@ -1320,9 +1827,17 @@ public:
       const MeshShaderRasterPipelineCreateDesc &Desc) override {
     assert(Desc.RTFormats.size() <= 8);
 
+    auto ShadingRateOrErr = getDXShadingRate(Device.Get(), Desc.ShadingRate);
+    if (!ShadingRateOrErr)
+      return ShadingRateOrErr.takeError();
+    if (auto Err = validateDXRasterSampleCount(Device.Get(), Desc.SampleCount,
+                                               Desc.RTFormats, Desc.DSFormat))
+      return Err;
+
     ComPtr<ID3D12RootSignature> RootSig;
+    llvm::SmallVector<RootSignatureLayout> Layout;
     if (auto Err = createRootSignature(Name, BindingsDesc, Desc.MS,
-                                       /*IsGraphics=*/true, RootSig))
+                                       /*IsGraphics=*/true, RootSig, Layout))
       return Err;
 
     const D3D12_SHADER_BYTECODE MSBytecode = {
@@ -1355,14 +1870,11 @@ public:
     for (size_t I = 0; I < Desc.RTFormats.size(); ++I)
       RTArray.RTFormats[I] = getDXGIFormat(Desc.RTFormats[I]);
 
-    CD3DX12_DEPTH_STENCIL_DESC1 DepthStencil(D3D12_DEFAULT);
-    DepthStencil.DepthEnable = true;
-    DepthStencil.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
-    DepthStencil.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
-    DepthStencil.StencilEnable = false;
+    CD3DX12_DEPTH_STENCIL_DESC1 DepthStencil(
+        getDXDepthStencilState(Desc.Stencil));
 
     DXGI_SAMPLE_DESC SampleDesc = {};
-    SampleDesc.Count = 1;
+    SampleDesc.Count = Desc.SampleCount;
 
     CD3DX12_PIPELINE_MESH_STATE_STREAM Stream;
     Stream.pRootSignature = RootSig.Get();
@@ -1388,7 +1900,9 @@ public:
             "Failed to create mesh shader PSO."))
       return Err;
 
-    return std::make_unique<DXPipelineState>(Name, RootSig, PSO, std::nullopt);
+    return std::make_unique<DXPipelineState>(Name, RootSig, std::move(Layout),
+                                             PSO, std::nullopt,
+                                             /*IsRT=*/false, *ShadingRateOrErr);
   }
 
   static std::wstring widen(llvm::StringRef S) {
@@ -1420,8 +1934,9 @@ public:
     ShaderContainer LibContainer = {};
     LibContainer.Shader = Desc.Library;
     ComPtr<ID3D12RootSignature> RootSig;
+    llvm::SmallVector<RootSignatureLayout> Layout;
     if (auto Err = createRootSignature(Name, BndDesc, LibContainer,
-                                       /*IsGraphics=*/false, RootSig))
+                                       /*IsGraphics=*/false, RootSig, Layout))
       return Err;
 
     CD3DX12_STATE_OBJECT_DESC SODesc(
@@ -1488,7 +2003,7 @@ public:
       return Err;
 
     auto State = std::make_unique<DXRayTracingPipelineState>(
-        Name, RootSig, StateObject, Properties);
+        Name, RootSig, Layout, StateObject, Properties);
     // Cache identifiers up-front. The driver-owned blobs are alive for
     // Properties' lifetime, which lives on the PSO.
     //
@@ -1658,6 +2173,13 @@ public:
       BufferSizeInBytes = CounterOffsetInBytes + sizeof(uint32_t);
     }
 
+    if (Desc.AccessType == BufferShaderAccessType::Raw) {
+      // If we have a raw buffer we need the allocation to be a multiple of 4
+      // bytes. Overallocate if we need to.
+      if (UINT64 Rem = BufferSizeInBytes % 4)
+        BufferSizeInBytes += Rem;
+    }
+
     const D3D12_HEAP_PROPERTIES HeapProps = CD3DX12_HEAP_PROPERTIES(HeapType);
     const D3D12_RESOURCE_DESC BufferDesc =
         CD3DX12_RESOURCE_DESC::Buffer(BufferSizeInBytes, Flags);
@@ -1706,7 +2228,8 @@ public:
       switch (Desc.AccessType) {
       case BufferShaderAccessType::Raw:
         SRVDesc.Format = DXGI_FORMAT_R32_TYPELESS;
-        SRVDesc.Buffer.NumElements = static_cast<uint32_t>(SizeInBytes / 4);
+        SRVDesc.Buffer.NumElements =
+            static_cast<uint32_t>(BufferSizeInBytes / 4);
         SRVDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
         break;
       case BufferShaderAccessType::Typed:
@@ -1740,7 +2263,8 @@ public:
       switch (Desc.AccessType) {
       case BufferShaderAccessType::Raw:
         UAVDesc.Format = DXGI_FORMAT_R32_TYPELESS;
-        UAVDesc.Buffer.NumElements = static_cast<uint32_t>(SizeInBytes / 4);
+        UAVDesc.Buffer.NumElements =
+            static_cast<uint32_t>(BufferSizeInBytes / 4);
         UAVDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
         break;
       case BufferShaderAccessType::Typed:
@@ -1793,17 +2317,30 @@ public:
     if (auto Err = validateTextureCreateDesc(Desc))
       return Err;
 
+    if (Desc.ArraySlices > D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION)
+      return llvm::createStringError(
+          std::errc::invalid_argument,
+          "D3D12 supports at most %u texture array slices; got %u.",
+          D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION, Desc.ArraySlices);
+    if (Desc.Depth > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION)
+      return llvm::createStringError(
+          std::errc::invalid_argument,
+          "D3D12 supports a depth of at most %u texels; got %u.",
+          D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION, Desc.Depth);
+    if (Desc.MipLevels > D3D12_REQ_MIP_LEVELS)
+      return llvm::createStringError(
+          std::errc::invalid_argument,
+          "D3D12 supports at most %u mip levels; got %u.", D3D12_REQ_MIP_LEVELS,
+          Desc.MipLevels);
+    if (auto Err = validateDXFormatSampleCount(
+            Device.Get(), Desc.Fmt, Desc.SampleCount,
+            (Desc.Usage & TextureUsage::DepthStencil) != 0))
+      return Err;
+
     const D3D12_HEAP_PROPERTIES HeapProps =
         CD3DX12_HEAP_PROPERTIES(getDXHeapType(Desc.Location));
 
-    D3D12_RESOURCE_DESC TexDesc = {};
-    TexDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    TexDesc.Width = Desc.Width;
-    TexDesc.Height = Desc.Height;
-    TexDesc.DepthOrArraySize = 1;
-    TexDesc.MipLevels = static_cast<UINT16>(Desc.MipLevels);
-    TexDesc.Format = getDXGIFormat(Desc.Fmt);
-    TexDesc.SampleDesc.Count = 1;
+    D3D12_RESOURCE_DESC TexDesc = getDXResourceDesc(Desc);
     if (Desc.Location == MemoryLocation::GpuOnly) {
       if (Desc.Backing == MemoryBacking::Sparse)
         TexDesc.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
@@ -1865,15 +2402,63 @@ public:
       SRVHandle = *SRVHandleOrErr;
 
       D3D12_SHADER_RESOURCE_VIEW_DESC SRVDesc = {};
-      SRVDesc.ViewDimension =
-          D3D12_SRV_DIMENSION_TEXTURE2D; // assume this is correct for now.
       SRVDesc.Shader4ComponentMapping =
           D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
       SRVDesc.Format = getDXGIFormatSRV(Desc.Fmt);
-      SRVDesc.Texture2D.MostDetailedMip = 0;
-      SRVDesc.Texture2D.MipLevels = Desc.MipLevels;
-      SRVDesc.Texture2D.PlaneSlice = 0;
-      SRVDesc.Texture2D.ResourceMinLODClamp = 0.0f;
+      SRVDesc.ViewDimension = getDXSRVDimension(Desc);
+      switch (SRVDesc.ViewDimension) {
+      case D3D12_SRV_DIMENSION_TEXTURE1D:
+        SRVDesc.Texture1D.MostDetailedMip = 0;
+        SRVDesc.Texture1D.MipLevels = Desc.MipLevels;
+        SRVDesc.Texture1D.ResourceMinLODClamp = 0.0f;
+        break;
+      case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:
+        SRVDesc.Texture1DArray.MostDetailedMip = 0;
+        SRVDesc.Texture1DArray.MipLevels = Desc.MipLevels;
+        SRVDesc.Texture1DArray.FirstArraySlice = 0;
+        SRVDesc.Texture1DArray.ArraySize = Desc.ArraySlices;
+        SRVDesc.Texture1DArray.ResourceMinLODClamp = 0.0f;
+        break;
+      case D3D12_SRV_DIMENSION_TEXTURE2D:
+        SRVDesc.Texture2D.MostDetailedMip = 0;
+        SRVDesc.Texture2D.MipLevels = Desc.MipLevels;
+        SRVDesc.Texture2D.PlaneSlice = 0;
+        SRVDesc.Texture2D.ResourceMinLODClamp = 0.0f;
+        break;
+      case D3D12_SRV_DIMENSION_TEXTURE2DMS:
+        break;
+      case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY:
+        SRVDesc.Texture2DMSArray.FirstArraySlice = 0;
+        SRVDesc.Texture2DMSArray.ArraySize = Desc.ArraySlices;
+        break;
+      case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
+        SRVDesc.Texture2DArray.MostDetailedMip = 0;
+        SRVDesc.Texture2DArray.MipLevels = Desc.MipLevels;
+        SRVDesc.Texture2DArray.FirstArraySlice = 0;
+        SRVDesc.Texture2DArray.ArraySize = Desc.ArraySlices;
+        SRVDesc.Texture2DArray.PlaneSlice = 0;
+        SRVDesc.Texture2DArray.ResourceMinLODClamp = 0.0f;
+        break;
+      case D3D12_SRV_DIMENSION_TEXTURE3D:
+        SRVDesc.Texture3D.MostDetailedMip = 0;
+        SRVDesc.Texture3D.MipLevels = Desc.MipLevels;
+        SRVDesc.Texture3D.ResourceMinLODClamp = 0.0f;
+        break;
+      case D3D12_SRV_DIMENSION_TEXTURECUBE:
+        SRVDesc.TextureCube.MostDetailedMip = 0;
+        SRVDesc.TextureCube.MipLevels = Desc.MipLevels;
+        SRVDesc.TextureCube.ResourceMinLODClamp = 0.0f;
+        break;
+      case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY:
+        SRVDesc.TextureCubeArray.MostDetailedMip = 0;
+        SRVDesc.TextureCubeArray.MipLevels = Desc.MipLevels;
+        SRVDesc.TextureCubeArray.First2DArrayFace = 0;
+        SRVDesc.TextureCubeArray.NumCubes = Desc.ArraySlices / 6;
+        SRVDesc.TextureCubeArray.ResourceMinLODClamp = 0.0f;
+        break;
+      default:
+        llvm_unreachable("Unhandled texture SRV dimension");
+      }
 
       Device->CreateShaderResourceView(TextureObject.Get(), &SRVDesc,
                                        SRVHandle);
@@ -1887,9 +2472,34 @@ public:
       UAVHandle = *UAVHandleOrErr;
 
       D3D12_UNORDERED_ACCESS_VIEW_DESC UAVDesc = {};
-      UAVDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-      UAVDesc.Texture2D.MipSlice = 0;
-      UAVDesc.Texture2D.PlaneSlice = 0;
+      UAVDesc.ViewDimension = getDXUAVDimension(Desc);
+      switch (UAVDesc.ViewDimension) {
+      case D3D12_UAV_DIMENSION_TEXTURE1D:
+        UAVDesc.Texture1D.MipSlice = 0;
+        break;
+      case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
+        UAVDesc.Texture1DArray.MipSlice = 0;
+        UAVDesc.Texture1DArray.FirstArraySlice = 0;
+        UAVDesc.Texture1DArray.ArraySize = Desc.ArraySlices;
+        break;
+      case D3D12_UAV_DIMENSION_TEXTURE2D:
+        UAVDesc.Texture2D.MipSlice = 0;
+        UAVDesc.Texture2D.PlaneSlice = 0;
+        break;
+      case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
+        UAVDesc.Texture2DArray.MipSlice = 0;
+        UAVDesc.Texture2DArray.FirstArraySlice = 0;
+        UAVDesc.Texture2DArray.ArraySize = Desc.ArraySlices;
+        UAVDesc.Texture2DArray.PlaneSlice = 0;
+        break;
+      case D3D12_UAV_DIMENSION_TEXTURE3D:
+        UAVDesc.Texture3D.MipSlice = 0;
+        UAVDesc.Texture3D.FirstWSlice = 0;
+        UAVDesc.Texture3D.WSize = Desc.Depth;
+        break;
+      default:
+        llvm_unreachable("Unhandled texture UAV dimension");
+      }
 
       Device->CreateUnorderedAccessView(TextureObject.Get(), nullptr, &UAVDesc,
                                         UAVHandle);
@@ -1920,9 +2530,72 @@ public:
     return Tex;
   }
 
+  llvm::Expected<std::unique_ptr<Sampler>>
+  createSampler(std::string Name, const SamplerCreateDesc &Desc) override {
+
+    auto HandleOrErr = SamplerAllocator.allocate();
+    if (!HandleOrErr)
+      return HandleOrErr.takeError();
+    const D3D12_CPU_DESCRIPTOR_HANDLE Handle = *HandleOrErr;
+
+    const D3D12_TEXTURE_ADDRESS_MODE AddressMode =
+        getDXTextureAddressMode(Desc.Address);
+
+    bool IsComparison = false;
+    D3D12_COMPARISON_FUNC ComparisonFunc = D3D12_COMPARISON_FUNC_NONE;
+    if (Desc.Kind == SamplerKind::SamplerComparison) {
+      IsComparison = true;
+      ComparisonFunc = getDXComparisonFunc(Desc.ComparisonOp);
+    }
+
+    const D3D12_SAMPLER_DESC SamplerDesc = {
+        getDXFilterMode(Desc.MinFilter, Desc.MagFilter, IsComparison),
+        AddressMode, // U
+        AddressMode, // V
+        AddressMode, // W
+        Desc.MipLODBias,
+        0, // MaxAnisotropy
+        ComparisonFunc,
+        {0.0f, 0.0f, 0.0f, 0.0f}, // BorderColor
+        Desc.MinLOD,
+        Desc.MaxLOD,
+    };
+
+    Device->CreateSampler(&SamplerDesc, Handle);
+
+    return std::make_unique<DXSampler>(Name, Desc, Handle);
+  }
+
   uint32_t getTextureUploadRowStrideInBytes(
       const TextureCreateDesc &Desc) const override {
     return getAlignedTexturePitch(Desc.Width, getFormatSizeInBytes(Desc.Fmt));
+  }
+
+  TextureUploadLayout
+  getTextureUploadLayout(const TextureCreateDesc &Desc) const override {
+    const D3D12_RESOURCE_DESC TexDesc = getDXResourceDesc(Desc);
+    const uint32_t NumSubresources = Desc.getSubresourceCount();
+    llvm::SmallVector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> Footprints(
+        NumSubresources);
+    llvm::SmallVector<UINT> NumRows(NumSubresources);
+    llvm::SmallVector<UINT64> RowSizes(NumSubresources);
+    UINT64 TotalBytes = 0;
+    Device->GetCopyableFootprints(&TexDesc, 0, NumSubresources, 0,
+                                  Footprints.data(), NumRows.data(),
+                                  RowSizes.data(), &TotalBytes);
+
+    TextureUploadLayout Layout;
+    Layout.TotalSizeInBytes = TotalBytes;
+    Layout.Subresources.reserve(NumSubresources);
+    for (uint32_t I = 0; I < NumSubresources; ++I) {
+      SubresourceFootprint Sub;
+      Sub.Offset = Footprints[I].Offset;
+      Sub.RowPitchInBytes = Footprints[I].Footprint.RowPitch;
+      Sub.RowSizeInBytes = static_cast<uint32_t>(RowSizes[I]);
+      Sub.NumRows = NumRows[I] * Footprints[I].Footprint.Depth;
+      Layout.Subresources.push_back(Sub);
+    }
+    return Layout;
   }
 
   static llvm::Expected<std::unique_ptr<offloadtest::Device>>
@@ -1990,11 +2663,16 @@ public:
     if (!CSUHeapOrErr)
       return CSUHeapOrErr.takeError();
 
+    auto SamplerHeapOrErr = DescriptorAllocator::create(
+        Device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 256);
+    if (!SamplerHeapOrErr)
+      return SamplerHeapOrErr.takeError();
+
     return std::make_unique<DXDevice>(
         Adapter, Device, std::move(*GraphicsQueueOrErr),
         std::move(*RTVHeapOrErr), std::move(*DSVHeapOrErr),
-        std::move(*CSUHeapOrErr), std::string(DescVec.data()),
-        std::move(DriverVer));
+        std::move(*CSUHeapOrErr), std::move(*SamplerHeapOrErr),
+        std::string(DescVec.data()), std::move(DriverVer));
   }
 
   const Capabilities &getCapabilities() override {
@@ -2038,18 +2716,56 @@ public:
     return llvm::Error::success();
   }
 
-  llvm::Error createDescriptorHeap(Pipeline &P,
-                                   ComPtr<ID3D12DescriptorHeap> &DescHeap) {
+  llvm::Error createDescriptorHeaps(Pipeline &P,
+                                    ComPtr<ID3D12DescriptorHeap> &DescHeap,
+                                    ComPtr<ID3D12DescriptorHeap> &SamplerHeap) {
     if (P.getDescriptorCount() == 0)
       return llvm::Error::success();
+
+    uint32_t DescriptorHeapSize = 0;
+    uint32_t SamplerHeapSize = 0;
+    uint32_t MaxBufferHeapIndex = 0;
+    uint32_t MaxSamplerHeapIndex = 0;
+
+    for (auto &D : P.Sets)
+      for (auto &R : D.Resources)
+        if (R.isSampler()) {
+          if (R.HeapIndex)
+            MaxSamplerHeapIndex =
+                std::max(MaxSamplerHeapIndex, R.HeapIndex.value());
+          else
+            SamplerHeapSize += 1;
+        } else {
+          uint32_t ArraySize = R.getArraySize();
+          if (R.HeapIndex)
+            MaxBufferHeapIndex = std::max(MaxBufferHeapIndex,
+                                          R.HeapIndex.value() + ArraySize - 1);
+          else
+            DescriptorHeapSize += ArraySize;
+        }
+
+    // Increase heap sizes to account for the maximum heap indices used;
+    // also prevents empty heaps.
+    DescriptorHeapSize = std::max(DescriptorHeapSize, MaxBufferHeapIndex + 1);
+    SamplerHeapSize = std::max(SamplerHeapSize, MaxSamplerHeapIndex + 1);
+
     const D3D12_DESCRIPTOR_HEAP_DESC HeapDesc = {
-        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        P.getDescriptorCountWithFlattenedArrays(),
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, DescriptorHeapSize,
         D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     if (auto Err = HR::toError(
             Device->CreateDescriptorHeap(&HeapDesc, IID_PPV_ARGS(&DescHeap)),
             "Failed to create descriptor heap."))
       return Err;
+
+    const D3D12_DESCRIPTOR_HEAP_DESC SamplerHeapDesc = {
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SamplerHeapSize,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    if (auto Err =
+            HR::toError(Device->CreateDescriptorHeap(
+                            &SamplerHeapDesc, IID_PPV_ARGS(&SamplerHeap)),
+                        "Failed to create sampler descriptor heap."))
+      return Err;
+
     return llvm::Error::success();
   }
 
@@ -2064,6 +2780,17 @@ public:
 
   llvm::Expected<std::unique_ptr<offloadtest::RenderPass>>
   createRenderPass(const offloadtest::RenderPassDesc &Desc) override {
+    llvm::SmallVector<Format> RTFormats;
+    RTFormats.reserve(Desc.ColorAttachments.size());
+    for (const auto &CA : Desc.ColorAttachments)
+      RTFormats.push_back(CA.Fmt);
+    std::optional<Format> DSFormat;
+    if (Desc.DepthStencil)
+      DSFormat = Desc.DepthStencil->Fmt;
+    if (auto Err = validateDXRasterSampleCount(Device.Get(), Desc.SampleCount,
+                                               RTFormats, DSFormat))
+      return Err;
+
     return std::make_unique<DXRenderPass>(Desc);
   }
 
@@ -2216,21 +2943,32 @@ public:
   }
 
   void buildDescriptorTables(llvm::ArrayRef<DescriptorTable> DescTables,
-                             const ComPtr<ID3D12DescriptorHeap> &DescHeap) {
+                             const ComPtr<ID3D12DescriptorHeap> &DescHeap,
+                             const ComPtr<ID3D12DescriptorHeap> &SamplerHeap) {
     // Bind descriptors in descriptor tables.
     if (!DescHeap)
       return;
-    uint32_t HeapIndex = 0;
+
+    uint32_t NextBufferHeapIndex = 0;
+    uint32_t NextSamplerHeapIndex = 0;
+
     const D3D12_CPU_DESCRIPTOR_HANDLE HeapStart =
         DescHeap->GetCPUDescriptorHandleForHeapStart();
+    const D3D12_CPU_DESCRIPTOR_HANDLE SamplerHeapStart =
+        SamplerHeap->GetCPUDescriptorHandleForHeapStart();
+
     const uint32_t DescHandleIncSize = Device->GetDescriptorHandleIncrementSize(
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const uint32_t SamplerHandleIncSize =
+        Device->GetDescriptorHandleIncrementSize(
+            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+
     for (auto &T : DescTables) {
       for (auto &R : T.Resources) {
         for (const auto &Set : R.second) {
           D3D12_CPU_DESCRIPTOR_HANDLE DescriptorHandle = {};
-          if (Set.Buffer != nullptr) {
-            const DXBuffer &BufferDX = llvm::cast<DXBuffer>(*Set.Buffer.get());
+          if (Set.Buf != nullptr) {
+            const DXBuffer &BufferDX = llvm::cast<DXBuffer>(*Set.Buf.get());
             switch (getDescriptorKind(R.first->Kind)) {
             case DescriptorKind::SRV:
               assert(BufferDX.SRVHandle.ptr != 0 &&
@@ -2251,9 +2989,8 @@ public:
               llvm_unreachable("Invalid DescriptorKind for a Buffer.");
               break;
             }
-          } else if (Set.Texture != nullptr) {
-            const DXTexture &TextureDX =
-                llvm::cast<DXTexture>(*Set.Texture.get());
+          } else if (Set.Tex != nullptr) {
+            const DXTexture &TextureDX = llvm::cast<DXTexture>(*Set.Tex.get());
             switch (getDescriptorKind(R.first->Kind)) {
             case DescriptorKind::SRV:
               assert(TextureDX.SRVHandle.ptr != 0 &&
@@ -2273,6 +3010,9 @@ public:
             const DXAccelerationStructure &AccelerationStructureDX =
                 llvm::cast<DXAccelerationStructure>(*Set.AS);
             DescriptorHandle = AccelerationStructureDX.SRVHandle;
+          } else if (Set.Smp != nullptr) {
+            const DXSampler &SamplerDX = llvm::cast<DXSampler>(*Set.Smp);
+            DescriptorHandle = SamplerDX.Handle;
           } else {
             llvm_unreachable("Resource was a texture nor buffer. Samplers "
                              "are unsupported");
@@ -2280,10 +3020,23 @@ public:
 
           assert(DescriptorHandle.ptr != 0 &&
                  "Somehow got a null descriptor :(");
-          Device->CopyDescriptorsSimple(
-              1, {HeapStart.ptr + HeapIndex * DescHandleIncSize},
-              DescriptorHandle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-          HeapIndex += 1;
+
+          std::optional<uint32_t> HeapIndex = R.first->HeapIndex;
+          if (Set.Smp != nullptr) {
+            uint32_t IndexInHeap =
+                HeapIndex ? HeapIndex.value() : NextSamplerHeapIndex++;
+
+            Device->CopyDescriptorsSimple(
+                1, {SamplerHeapStart.ptr + IndexInHeap * SamplerHandleIncSize},
+                DescriptorHandle, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+          } else {
+            uint32_t IndexInHeap =
+                HeapIndex ? HeapIndex.value() : NextBufferHeapIndex++;
+
+            Device->CopyDescriptorsSimple(
+                1, {HeapStart.ptr + IndexInHeap * DescHandleIncSize},
+                DescriptorHandle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+          }
         }
       }
     }
@@ -2291,14 +3044,16 @@ public:
 
   llvm::Error
   createComputeCommands(Pipeline &P, SharedInvocationState &IS,
-                        const ComPtr<ID3D12DescriptorHeap> &DescHeap) {
+                        const ComPtr<ID3D12DescriptorHeap> &DescHeap,
+                        const ComPtr<ID3D12DescriptorHeap> &SamplerHeap) {
     const DXCommandBuffer &DXCB = llvm::cast<DXCommandBuffer>(*IS.CB);
 
-    CD3DX12_GPU_DESCRIPTOR_HANDLE Handle;
+    CD3DX12_GPU_DESCRIPTOR_HANDLE Handle, SamplerHandle;
     if (DescHeap) {
-      ID3D12DescriptorHeap *const Heaps[] = {DescHeap.Get()};
-      DXCB.CmdList->SetDescriptorHeaps(1, Heaps);
+      ID3D12DescriptorHeap *const Heaps[] = {DescHeap.Get(), SamplerHeap.Get()};
+      DXCB.CmdList->SetDescriptorHeaps(2, Heaps);
       Handle = DescHeap->GetGPUDescriptorHandleForHeapStart();
+      SamplerHandle = SamplerHeap->GetGPUDescriptorHandleForHeapStart();
     }
     const DXPipelineState &DXPipeline =
         llvm::cast<DXPipelineState>(*IS.Pipeline.get());
@@ -2306,8 +3061,22 @@ public:
 
     const uint32_t Inc = Device->GetDescriptorHandleIncrementSize(
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const uint32_t SamplerInc = Device->GetDescriptorHandleIncrementSize(
+        D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
 
     if (P.Settings.DX.RootParams.size() > 0) {
+
+      // Samplers are not supported in RootParams, error if we do find any.
+      // TODO: https://github.com/llvm/offload-test-suite/issues/1400
+      for (const auto &Set : P.Sets) {
+        for (const auto &R : Set.Resources) {
+          if (R.isSampler())
+            return llvm::createStringError(
+                "Descriptor tables containing samplers are not yet supported "
+                "with explicit RootParameters.");
+        }
+      }
+
       uint32_t ConstantOffset = 0u;
       uint32_t RootParamIndex = 0u;
       uint32_t DescriptorTableIndex = 0u;
@@ -2340,7 +3109,7 @@ public:
                 "Root descriptor cannot refer to resource arrays.");
 
           const DXBuffer *BufferDX = llvm::cast_if_present<DXBuffer>(
-              RootDescIt->second.back().Buffer.get());
+              RootDescIt->second.back().Buf.get());
           if (!BufferDX) {
             return llvm::createStringError(
                 std::errc::value_too_large,
@@ -2363,7 +3132,8 @@ public:
                                                            VirtualAddress);
             break;
           case DescriptorKind::SAMPLER:
-            llvm_unreachable("Not implemented yet.");
+            llvm_unreachable(
+                "Samplers cannot be written directly into the Root Signature.");
           }
           ++RootDescIt;
           break;
@@ -2373,9 +3143,22 @@ public:
       // If no explicit root parameters are provided, fall back to using the
       // descriptor set layout. This is to make it easier to write tests that
       // don't need complicated root signatures.
-      for (uint32_t Idx = 0u; Idx < P.Sets.size(); ++Idx) {
-        DXCB.CmdList->SetComputeRootDescriptorTable(Idx, Handle);
-        Handle.Offset(P.Sets[Idx].Resources.size(), Inc);
+      for (uint32_t I = 0, N = DXPipeline.Layout.size(); I < N; ++I) {
+        const auto &Layout = DXPipeline.Layout[I];
+        switch (Layout.ParameterType) {
+        case RootParameterType::DescriptorTable:
+          DXCB.CmdList->SetComputeRootDescriptorTable(I, Handle);
+          Handle.Offset(Layout.Count, Inc);
+          break;
+        case RootParameterType::SamplerTable:
+          DXCB.CmdList->SetComputeRootDescriptorTable(I, SamplerHandle);
+          SamplerHandle.Offset(Layout.Count, SamplerInc);
+          break;
+        default:
+          return llvm::createStringError(
+              "Root Signatures that contain constants and inline descriptors "
+              "require custom RootParameters to be defined.");
+        }
       }
     }
 
@@ -2422,17 +3205,43 @@ public:
 
   llvm::Error
   createGraphicsCommands(Pipeline &P, SharedInvocationState &IS,
-                         const ComPtr<ID3D12DescriptorHeap> &DescHeap) {
+                         const ComPtr<ID3D12DescriptorHeap> &DescHeap,
+                         const ComPtr<ID3D12DescriptorHeap> &SamplerHeap) {
     const DXPipelineState &DXPipeline =
         llvm::cast<DXPipelineState>(*IS.Pipeline.get());
     const DXCommandBuffer &DXCB = llvm::cast<DXCommandBuffer>(*IS.CB);
-
     DXCB.CmdList->SetGraphicsRootSignature(DXPipeline.RootSig.Get());
+
     if (DescHeap) {
-      ID3D12DescriptorHeap *const Heaps[] = {DescHeap.Get()};
-      DXCB.CmdList->SetDescriptorHeaps(1, Heaps);
-      DXCB.CmdList->SetGraphicsRootDescriptorTable(
-          0, DescHeap->GetGPUDescriptorHandleForHeapStart());
+      ID3D12DescriptorHeap *const Heaps[] = {DescHeap.Get(), SamplerHeap.Get()};
+      DXCB.CmdList->SetDescriptorHeaps(2, Heaps);
+      CD3DX12_GPU_DESCRIPTOR_HANDLE Handle(
+          DescHeap->GetGPUDescriptorHandleForHeapStart());
+      CD3DX12_GPU_DESCRIPTOR_HANDLE SamplerHandle(
+          SamplerHeap->GetGPUDescriptorHandleForHeapStart());
+
+      const uint32_t Inc = Device->GetDescriptorHandleIncrementSize(
+          D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+      const uint32_t SamplerInc = Device->GetDescriptorHandleIncrementSize(
+          D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+
+      for (uint32_t I = 0, N = DXPipeline.Layout.size(); I < N; ++I) {
+        const auto &Layout = DXPipeline.Layout[I];
+        switch (Layout.ParameterType) {
+        case RootParameterType::DescriptorTable:
+          DXCB.CmdList->SetGraphicsRootDescriptorTable(I, Handle);
+          Handle.Offset(Layout.Count, Inc);
+          break;
+        case RootParameterType::SamplerTable:
+          DXCB.CmdList->SetGraphicsRootDescriptorTable(I, SamplerHandle);
+          SamplerHandle.Offset(Layout.Count, SamplerInc);
+          break;
+        default:
+          return llvm::createStringError(
+              "Root Signatures that contain constants and inline descriptors "
+              "require custom RootParameters to be defined.");
+        }
+      }
     }
 
     RenderPassBeginDesc BeginDesc = {};
@@ -2445,17 +3254,13 @@ public:
       return EncOrErr.takeError();
     auto &Encoder = *EncOrErr.get();
 
-    Viewport VP;
-    VP.Width =
-        static_cast<float>(P.Bindings.RTargetBufferPtr->OutputProps.Width);
-    VP.Height =
-        static_cast<float>(P.Bindings.RTargetBufferPtr->OutputProps.Height);
-    Encoder.setViewport(VP);
-
-    ScissorRect Scissor;
-    Scissor.Width = static_cast<uint32_t>(VP.Width);
-    Scissor.Height = static_cast<uint32_t>(VP.Height);
-    Encoder.setScissor(Scissor);
+    const llvm::SmallVector<Viewport> Viewports = P.Bindings.getViewports();
+    const llvm::SmallVector<ScissorRect> Scissors = P.Bindings.getScissors();
+    const uint32_t ViewportCount = P.Bindings.getViewportCount();
+    assert(Viewports.size() == ViewportCount);
+    assert(Scissors.size() == ViewportCount);
+    Encoder.setViewports(Viewports);
+    Encoder.setScissors(Scissors);
 
     if (P.isTraditionalRaster()) {
       if (IS.VB)
@@ -2481,8 +3286,13 @@ public:
       return EncoderOrErr.takeError();
     auto ReadbackEncoder = std::move(*EncoderOrErr);
 
-    if (auto Err = ReadbackEncoder->copyTextureToBuffer(*IS.RenderTarget,
-                                                        *IS.RTReadback))
+    if (IS.ResolveTarget)
+      if (auto Err = ReadbackEncoder->resolveTexture(*IS.RenderTarget,
+                                                     *IS.ResolveTarget))
+        return Err;
+
+    if (auto Err = ReadbackEncoder->copyTextureToBuffer(
+            IS.readbackSourceTexture(), *IS.RTReadback))
       return Err;
 
     for (auto &Table : IS.DescTables)
@@ -2502,8 +3312,8 @@ public:
   llvm::Error executeProgram(Pipeline &P) override {
     llvm::outs() << "Configuring execution on device: " << Description << "\n";
 
-    ComPtr<ID3D12DescriptorHeap> DescHeap;
-    if (auto Err = createDescriptorHeap(P, DescHeap))
+    ComPtr<ID3D12DescriptorHeap> DescHeap, SamplerHeap;
+    if (auto Err = createDescriptorHeaps(P, DescHeap, SamplerHeap))
       return Err;
     llvm::outs() << "Descriptor heap created.\n";
 
@@ -2518,7 +3328,7 @@ public:
       return Err;
     llvm::outs() << "Buffers created.\n";
 
-    buildDescriptorTables(State.DescTables, DescHeap);
+    buildDescriptorTables(State.DescTables, DescHeap, SamplerHeap);
 
     if (!P.AccelStructs.BLAS.empty() || !P.AccelStructs.TLAS.empty()) {
       auto EncOrErr = State.CB->createComputeEncoder();
@@ -2537,9 +3347,9 @@ public:
       for (auto &R : S.Resources) {
         ResourceBindingDesc ResourceBinding = {};
         ResourceBinding.Kind = R.Kind;
-        ResourceBinding.DXBinding.Register = R.DXBinding.Register;
-        ResourceBinding.DXBinding.Space = R.DXBinding.Space;
+        ResourceBinding.DXBinding = R.DXBinding;
         ResourceBinding.VKBinding = R.VKBinding;
+        ResourceBinding.HeapIndex = R.HeapIndex;
         ResourceBinding.DescriptorCount = R.getArraySize();
 
         Layout.ResourceBindings.push_back(ResourceBinding);
@@ -2565,27 +3375,31 @@ public:
         return PipelineStateOrErr.takeError();
       State.Pipeline = std::move(*PipelineStateOrErr);
       llvm::outs() << "Compute Pipeline created.\n";
-      if (auto Err = createComputeCommands(P, State, DescHeap))
+      if (auto Err = createComputeCommands(P, State, DescHeap, SamplerHeap))
         return Err;
       llvm::outs() << "Compute command list created.\n";
 
     } else if (P.isRaster()) {
 
-      // Begin a render pass: bind RT/DSV and clear depth-stencil. Color
-      // load action is Load — the existing inline code didn't clear color.
+      // Stencil rejection leaves pixels untouched, so enabled stencil tests
+      // need a defined background. Preserve the existing load action otherwise.
       ColorAttachmentFormatDesc ColorAttachment = {};
       ColorAttachment.Fmt = State.RenderTarget->getDesc().Fmt;
-      ColorAttachment.Load = LoadAction::Load;
+      ColorAttachment.Load = P.Stencil && P.Stencil->Enabled ? LoadAction::Clear
+                                                             : LoadAction::Load;
       ColorAttachment.Store = StoreAction::Store;
 
       DepthStencilAttachmentFormatDesc DSAttachment = {};
       DSAttachment.Fmt = State.DepthStencil->getDesc().Fmt;
       DSAttachment.DepthLoad = LoadAction::Clear;
       DSAttachment.DepthStore = StoreAction::Store;
-      DSAttachment.StencilLoad = LoadAction::DontCare;
+      DSAttachment.StencilLoad = P.Stencil && P.Stencil->Enabled
+                                     ? LoadAction::Clear
+                                     : LoadAction::DontCare;
       DSAttachment.StencilStore = StoreAction::DontCare;
 
       RenderPassDesc PassDesc;
+      PassDesc.SampleCount = P.Bindings.SampleCount;
       PassDesc.ColorAttachments.push_back(ColorAttachment);
       PassDesc.DepthStencil = DSAttachment;
 
@@ -2610,8 +3424,12 @@ public:
 
         TraditionalRasterPipelineCreateDesc PipelineDesc = {};
         PipelineDesc.Topology = P.Bindings.Topology;
+        PipelineDesc.ShadingRate = P.ShadingRate;
+        PipelineDesc.Stencil = P.Stencil.value_or(StencilState{});
         PipelineDesc.PatchControlPoints = P.Bindings.PatchControlPoints;
         PipelineDesc.DSFormat = Format::D32FloatS8Uint;
+        PipelineDesc.ViewportCount = P.Bindings.getViewportCount();
+        PipelineDesc.SampleCount = P.Bindings.SampleCount;
         for (auto &Shader : P.Shaders) {
           ShaderContainer SC = {};
           SC.EntryPoint = Shader.Entry;
@@ -2648,7 +3466,11 @@ public:
       } else if (P.isMeshShaderRaster()) {
         MeshShaderRasterPipelineCreateDesc PipelineDesc = {};
         PipelineDesc.Topology = P.Bindings.Topology;
+        PipelineDesc.ShadingRate = P.ShadingRate;
+        PipelineDesc.Stencil = P.Stencil.value_or(StencilState{});
         PipelineDesc.DSFormat = Format::D32FloatS8Uint;
+        PipelineDesc.ViewportCount = P.Bindings.getViewportCount();
+        PipelineDesc.SampleCount = P.Bindings.SampleCount;
         for (auto &Shader : P.Shaders) {
           ShaderContainer SC = {};
           SC.EntryPoint = Shader.Entry;
@@ -2671,7 +3493,7 @@ public:
         llvm::outs() << "Mesh Shader Pipeline created.\n";
       }
 
-      if (auto Err = createGraphicsCommands(P, State, DescHeap))
+      if (auto Err = createGraphicsCommands(P, State, DescHeap, SamplerHeap))
         return Err;
       llvm::outs() << "Graphics command list created complete.\n";
     } else if (P.isRayTracing()) {
@@ -2702,7 +3524,7 @@ public:
       State.SBT = std::move(*SBTOrErr);
       llvm::outs() << "Shader Binding Table created.\n";
 
-      if (auto Err = createComputeCommands(P, State, DescHeap))
+      if (auto Err = createComputeCommands(P, State, DescHeap, SamplerHeap))
         return Err;
       llvm::outs() << "RayTracing command list created.\n";
     } else {
@@ -2743,17 +3565,7 @@ DXCommandBuffer::createRenderEncoder(
   auto &DXPass = llvm::cast<DXRenderPass>(*Desc.Pass);
   const offloadtest::RenderPassDesc &PassDesc = DXPass.Desc;
 
-  if (Desc.ColorAttachments.size() != PassDesc.ColorAttachments.size())
-    return llvm::createStringError(
-        std::errc::invalid_argument,
-        "RenderPassBeginDesc color attachment count does not match its "
-        "RenderPass.");
-  if (PassDesc.DepthStencil.has_value() != (Desc.DepthStencil != nullptr))
-    return llvm::createStringError(std::errc::invalid_argument,
-                                   "RenderPassBeginDesc depth-stencil "
-                                   "presence does not match its RenderPass.");
-
-  if (auto Err = findAndValidateRenderPassTextureSize(Desc, nullptr, nullptr))
+  if (auto Err = validateRenderPassBeginDesc(PassDesc, Desc))
     return Err;
 
   // Validate attachments and gather the RTV / DSV CPU handles. RT and DSV
@@ -2764,10 +3576,6 @@ DXCommandBuffer::createRenderEncoder(
   RTTextures.reserve(Desc.ColorAttachments.size());
   RTVHandles.reserve(Desc.ColorAttachments.size());
   for (offloadtest::Texture *Tex : Desc.ColorAttachments) {
-    if (!Tex)
-      return llvm::createStringError(
-          std::errc::invalid_argument,
-          "RenderPassBeginDesc has a null color attachment texture.");
     auto &DXTex = llvm::cast<DXTexture>(*Tex);
     if (DXTex.RTVHandle.ptr == 0)
       return llvm::createStringError(

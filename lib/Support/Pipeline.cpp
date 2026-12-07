@@ -10,14 +10,75 @@
 //===----------------------------------------------------------------------===//
 
 #include "Support/Pipeline.h"
+
+#include "API/Texture.h"
+
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
+
+#include <cmath>
 
 using namespace offloadtest;
 
 static bool isFloatingPointFormat(DataFormat Format) {
   return Format == DataFormat::Float16 || Format == DataFormat::Float32 ||
          Format == DataFormat::Float64;
+}
+
+// Checks that a texture resource's YAML description is self consistent.
+static llvm::Error validateTextureResource(const Resource &R) {
+  assert(R.isTexture() && R.BufferPtr &&
+         "validateTextureResource requires a resolved texture resource");
+
+  const OutputProperties &Props = R.BufferPtr->OutputProps;
+
+  if (Props.Width <= 0)
+    return llvm::createStringError(
+        std::errc::invalid_argument,
+        "Texture resource '%s' requires OutputProps with a non-zero Width.",
+        R.Name.c_str());
+
+  if (Props.Height <= 0)
+    return llvm::createStringError(
+        std::errc::invalid_argument,
+        "Texture resource '%s' requires OutputProps with a non-zero Height.",
+        R.Name.c_str());
+
+  if (Props.Depth <= 0)
+    return llvm::createStringError(
+        std::errc::invalid_argument,
+        "Texture resource '%s' requires OutputProps with a non-zero Depth.",
+        R.Name.c_str());
+
+  if (Props.MipLevels <= 0)
+    return llvm::createStringError(
+        std::errc::invalid_argument,
+        "Texture resource '%s' requires at least one mip level (got %d).",
+        R.Name.c_str(), Props.MipLevels);
+
+  const uint32_t Slices = static_cast<uint32_t>(Props.ArraySlices);
+  if (R.isTextureCube()) {
+    if (Slices % 6 != 0)
+      return llvm::createStringError(
+          std::errc::invalid_argument,
+          "Resource '%s' is a texture cube, so ArraySlices must be a multiple "
+          "of 6 (got %u).",
+          R.Name.c_str(), Slices);
+    if (!R.isTextureArray() && Slices != 6)
+      return llvm::createStringError(
+          std::errc::invalid_argument,
+          "Resource '%s' is not a cube array, so ArraySlices must be 6 "
+          "(got %u).",
+          R.Name.c_str(), Slices);
+  } else if (!R.isTextureArray() && Slices != 1) {
+    return llvm::createStringError(
+        std::errc::invalid_argument,
+        "Resource '%s' is not a texture array, so ArraySlices must be 1 "
+        "(got %u).",
+        R.Name.c_str(), Slices);
+  }
+
+  return llvm::Error::success();
 }
 
 void PushConstantBlock::getContent(
@@ -50,6 +111,28 @@ uint32_t PushConstantBlock::size() const {
   return Size;
 }
 
+llvm::SmallVector<Viewport> IOBindings::getViewports() const {
+  if (!Viewports.empty())
+    return Viewports;
+
+  assert(RTargetBufferPtr && "Raster pipeline has no render target");
+  Viewport VP;
+  VP.Width = static_cast<float>(RTargetBufferPtr->OutputProps.Width);
+  VP.Height = static_cast<float>(RTargetBufferPtr->OutputProps.Height);
+  return {VP};
+}
+
+llvm::SmallVector<ScissorRect> IOBindings::getScissors() const {
+  if (!Scissors.empty())
+    return Scissors;
+
+  assert(RTargetBufferPtr && "Raster pipeline has no render target");
+  ScissorRect Rect;
+  Rect.Width = static_cast<uint32_t>(RTargetBufferPtr->OutputProps.Width);
+  Rect.Height = static_cast<uint32_t>(RTargetBufferPtr->OutputProps.Height);
+  return {Rect};
+}
+
 namespace llvm {
 namespace yaml {
 
@@ -59,6 +142,9 @@ void MappingTraits<offloadtest::Pipeline>::mapping(IO &I,
 
   // Runtime-specific settings.
   I.mapOptional("RuntimeSettings", P.Settings);
+  I.mapOptional("ShadingRate", P.ShadingRate,
+                offloadtest::FragmentShadingRate::Rate1x1);
+  I.mapOptional("StencilState", P.Stencil);
 
   I.mapRequired("Buffers", P.Buffers);
   I.mapOptional("Samplers", P.Samplers);
@@ -78,6 +164,9 @@ void MappingTraits<offloadtest::Pipeline>::mapping(IO &I,
   if (auto Err = P.validatePipelineKind())
     I.setError(llvm::toString(std::move(Err)));
 
+  if (P.Stencil && !P.isRaster())
+    I.setError("StencilState is only valid on a raster pipeline");
+
   I.mapOptional("DispatchParameters", P.DispatchParameters);
   if (auto Err = P.validateDispatchParameters())
     I.setError(llvm::toString(std::move(Err)));
@@ -96,10 +185,18 @@ void MappingTraits<offloadtest::Pipeline>::mapping(IO &I,
           R.BufferPtr = P.getBuffer(R.Name);
           if (!R.BufferPtr)
             I.setError(Twine("Referenced buffer ") + R.Name + " not found!");
+          else if (auto Err = validateTextureResource(R))
+            I.setError(llvm::toString(std::move(Err)));
         } else if (R.isSampler()) {
           R.SamplerPtr = P.getSampler(R.Name);
           if (!R.SamplerPtr)
             I.setError(Twine("Referenced sampler ") + R.Name + " not found!");
+        } else if (R.isTexture()) {
+          R.BufferPtr = P.getBuffer(R.Name);
+          if (!R.BufferPtr)
+            I.setError(Twine("Referenced buffer ") + R.Name + " not found!");
+          else if (auto Err = validateTextureResource(R))
+            I.setError(llvm::toString(std::move(Err)));
         } else {
           R.BufferPtr = P.getBuffer(R.Name);
           if (!R.BufferPtr)
@@ -196,16 +293,18 @@ void MappingTraits<offloadtest::Pipeline>::mapping(IO &I,
 
     // Resolve BLAS name references in TLAS instance descriptions.
     for (auto &T : P.AccelStructs.TLAS) {
-      for (auto &Inst : T.Instances) {
-        for (int Idx = 0, E = P.AccelStructs.BLAS.size(); Idx < E; ++Idx) {
-          if (P.AccelStructs.BLAS[Idx].Name == Inst.BLAS) {
-            Inst.BLASIdx = Idx;
-            break;
+      for (auto &Elt : T.Instances) {
+        for (auto &Inst : Elt) {
+          for (int Idx = 0, E = P.AccelStructs.BLAS.size(); Idx < E; ++Idx) {
+            if (P.AccelStructs.BLAS[Idx].Name == Inst.BLAS) {
+              Inst.BLASIdx = Idx;
+              break;
+            }
           }
+          if (Inst.BLASIdx < 0)
+            I.setError(Twine("TLAS '") + T.Name + "': referenced BLAS '" +
+                       Inst.BLAS + "' not found!");
         }
-        if (Inst.BLASIdx < 0)
-          I.setError(Twine("TLAS '") + T.Name + "': referenced BLAS '" +
-                     Inst.BLAS + "' not found!");
       }
     }
   }
@@ -332,8 +431,8 @@ static void setCounters(IO &I, offloadtest::CPUBuffer &B) {
   }
 }
 
-void MappingTraits<offloadtest::Sampler>::mapping(IO &I,
-                                                  offloadtest::Sampler &S) {
+void MappingTraits<offloadtest::YAMLSampler>::mapping(
+    IO &I, offloadtest::YAMLSampler &S) {
   I.mapRequired("Name", S.Name);
   I.mapOptional("Kind", S.Kind);
   I.mapOptional("MinFilter", S.MinFilter);
@@ -423,17 +522,31 @@ void MappingTraits<offloadtest::CPUBuffer>::mapping(IO &I,
   I.mapOptional("OutputProps", B.OutputProps);
 
   if (!I.outputting() && B.OutputProps.Width > 0) {
-    uint32_t ExpectedSize = 0;
+    if (B.OutputProps.ArraySlices < 1) {
+      I.setError(Twine("Buffer '") + B.Name +
+                 "' has an invalid ArraySlices count (" +
+                 Twine(B.OutputProps.ArraySlices) + "); must be at least 1");
+      return;
+    }
+    // Texture array data is laid out slice-major: the full mip chain of slice
+    // 0, then the full mip chain of slice 1, and so on, matching D3D12's
+    // subresource ordering (`Mip + Slice * MipLevels`).
+    uint64_t MipChainSize = 0;
     uint32_t W = B.OutputProps.Width;
     uint32_t H = B.OutputProps.Height;
     uint32_t D = B.OutputProps.Depth;
     const uint32_t ElementSize = B.getElementSize();
     for (int I = 0; I < B.OutputProps.MipLevels; ++I) {
-      ExpectedSize += W * H * D * ElementSize;
+      MipChainSize += static_cast<uint64_t>(W) * H * D * ElementSize;
       W = std::max(1u, W / 2);
       H = std::max(1u, H / 2);
       D = std::max(1u, D / 2);
     }
+    // Computed in 64 bits: a large texture's mip chain, or that chain times a
+    // large slice count, overflows 32 bits and would let a mismatched buffer
+    // compare equal.
+    const uint64_t ExpectedSize =
+        MipChainSize * static_cast<uint32_t>(B.OutputProps.ArraySlices);
 
     if (B.Size != ExpectedSize)
       I.setError(Twine("Buffer '") + B.Name + "' size (" + Twine(B.Size) +
@@ -449,8 +562,16 @@ void MappingTraits<offloadtest::Resource>::mapping(IO &I,
   I.mapOptional("HasCounter", R.HasCounter, 0);
   I.mapOptional("TilesMapped", R.TilesMapped);
   I.mapOptional("IsReserved", R.IsReserved);
-  I.mapRequired("DirectXBinding", R.DXBinding);
+  I.mapOptional("DirectXBinding", R.DXBinding);
   I.mapOptional("VulkanBinding", R.VKBinding);
+  I.mapOptional("HeapIndex", R.HeapIndex);
+
+  // A resource is reached either through a descriptor table (DirectXBinding)
+  // or by directly indexing the descriptor heap (HeapIndex), never both.
+  if (R.DXBinding.has_value() == R.HeapIndex.has_value())
+    I.setError(Twine("Resource '") + R.Name +
+               "' must specify exactly one of 'DirectXBinding' or "
+               "'HeapIndex'.");
 }
 
 void MappingTraits<offloadtest::DirectXBinding>::mapping(
@@ -481,6 +602,69 @@ void MappingTraits<offloadtest::IOBindings>::mapping(
   I.mapOptional("Topology", B.Topology,
                 offloadtest::PrimitiveTopology::TriangleList);
   I.mapOptional("PatchControlPoints", B.PatchControlPoints);
+  I.mapOptional("SampleCount", B.SampleCount, 1u);
+  I.mapOptional("Viewports", B.Viewports);
+  I.mapOptional("Scissors", B.Scissors);
+
+  const size_t MaxVPs = offloadtest::MaxViewports;
+  if (B.Viewports.size() > MaxVPs)
+    I.setError(Twine("Bindings: at most ") + std::to_string(MaxVPs) +
+               " Viewports may be specified, found " +
+               std::to_string(B.Viewports.size()) + ".");
+  if (B.Scissors.size() > MaxVPs)
+    I.setError(Twine("Bindings: at most ") + std::to_string(MaxVPs) +
+               " Scissors may be specified, found " +
+               std::to_string(B.Scissors.size()) + ".");
+  if (B.Viewports.size() != B.Scissors.size())
+    I.setError(Twine("Bindings: 'Scissors' has ") +
+               std::to_string(B.Scissors.size()) + " entries but there are " +
+               std::to_string(B.Viewports.size()) +
+               " viewports; they must match.");
+}
+
+void MappingTraits<offloadtest::StencilState>::mapping(
+    IO &I, offloadtest::StencilState &S) {
+  I.mapOptional("Enabled", S.Enabled, false);
+  I.mapOptional("ClearValue", S.ClearValue, 0u);
+  I.mapOptional("ComparisonOp", S.ComparisonOp,
+                offloadtest::CompareFunction::Equal);
+  if (S.ClearValue > 255)
+    I.setError("StencilState.ClearValue must be in the range 0..255");
+}
+
+void MappingTraits<offloadtest::Viewport>::mapping(IO &I,
+                                                   offloadtest::Viewport &V) {
+  I.mapOptional("X", V.X, 0.0f);
+  I.mapOptional("Y", V.Y, 0.0f);
+  I.mapRequired("Width", V.Width);
+  I.mapRequired("Height", V.Height);
+  I.mapOptional("MinDepth", V.MinDepth, 0.0f);
+  I.mapOptional("MaxDepth", V.MaxDepth, 1.0f);
+
+  if (!std::isfinite(V.X) || !std::isfinite(V.Y) || !std::isfinite(V.Width) ||
+      !std::isfinite(V.Height) || !std::isfinite(V.MinDepth) ||
+      !std::isfinite(V.MaxDepth)) {
+    I.setError("Viewport values must be finite.");
+    return;
+  }
+  if (V.Width <= 0 || V.Height <= 0)
+    I.setError("Viewport width and height must be positive.");
+  if (V.MinDepth < 0 || V.MaxDepth > 1 || V.MinDepth > V.MaxDepth)
+    I.setError(
+        "Viewport depth range must satisfy 0 <= MinDepth <= MaxDepth <= 1.");
+}
+
+void MappingTraits<offloadtest::ScissorRect>::mapping(
+    IO &I, offloadtest::ScissorRect &S) {
+  I.mapOptional("X", S.X, 0);
+  I.mapOptional("Y", S.Y, 0);
+  I.mapRequired("Width", S.Width);
+  I.mapRequired("Height", S.Height);
+
+  if (S.X < 0 || S.Y < 0)
+    I.setError("Scissor X and Y must be non-negative.");
+  if (S.Width == 0 || S.Height == 0)
+    I.setError("Scissor width and height must be positive.");
 }
 
 void MappingTraits<offloadtest::PushConstantBlock>::mapping(
@@ -551,6 +735,7 @@ void MappingTraits<offloadtest::OutputProperties>::mapping(
   I.mapRequired("Width", P.Width);
   I.mapRequired("Depth", P.Depth);
   I.mapOptional("MipLevels", P.MipLevels, 1);
+  I.mapOptional("ArraySlices", P.ArraySlices, 1);
 }
 
 void MappingTraits<offloadtest::dx::RootResource>::mapping(
@@ -610,6 +795,7 @@ void MappingTraits<offloadtest::Result>::mapping(IO &I,
   case Rule::BufferFloatULP: {
     I.mapRequired("ULPT", R.ULPT);
     I.mapOptional("DenormMode", R.DM);
+    I.mapOptional("ZeroTolerance", R.ZeroTolerance, 0.0);
     break;
   }
   case Rule::BufferFloatEpsilon: {
@@ -694,7 +880,34 @@ void MappingTraits<offloadtest::InstanceDesc>::mapping(
 void MappingTraits<offloadtest::TLASDesc>::mapping(IO &I,
                                                    offloadtest::TLASDesc &D) {
   I.mapRequired("Name", D.Name);
+  I.mapOptional("ArraySize", D.ArraySize, 1u);
+
+  if (I.outputting()) {
+    if (D.ArraySize == 1) {
+      // single-element output: emit a flat `Instances:` list (parallel to
+      // CPUBuffer's single-element `Data: [...]` form).
+      I.mapRequired("Instances", D.Instances.front());
+    } else {
+      I.mapRequired("Instances", D.Instances);
+    }
+    return;
+  }
+
+  if (D.ArraySize == 1) {
+    // single-element input: read a flat `Instances:` list.
+    llvm::SmallVector<offloadtest::InstanceDesc> Insts;
+    I.mapRequired("Instances", Insts);
+    D.Instances.push_back(std::move(Insts));
+    return;
+  }
+
+  // array input: read a list-of-lists; validate length matches ArraySize.
   I.mapRequired("Instances", D.Instances);
+  if (D.Instances.size() != D.ArraySize) {
+    I.setError(llvm::Twine("Expected ") + llvm::Twine(D.ArraySize) +
+               " instance lists, found " + llvm::Twine(D.Instances.size()));
+    return;
+  }
 }
 
 void MappingTraits<offloadtest::AccelerationStructureDescs>::mapping(
@@ -771,7 +984,17 @@ llvm::Error offloadtest::Pipeline::validatePipelineKind() {
   const bool HasAmplificationStage =
       HasShaderType[llvm::to_underlying(Stages::Amplification)];
 
+  if (auto Err =
+          validateSampleCount(Bindings.SampleCount, "Bindings.SampleCount"))
+    return Err;
+  if (Bindings.SampleCount != 1 && !HasVertexStage && !HasMeshStage)
+    return llvm::createStringError(
+        "Bindings.SampleCount is only valid on a raster pipeline.");
+
   if (HasAnyRayTracingStage) {
+    if (ShadingRate != FragmentShadingRate::Rate1x1)
+      return llvm::createStringError(
+          "ShadingRate is only valid on a raster pipeline.");
     if (HasComputeStage || HasVertexStage || HasMeshStage ||
         HasAmplificationStage)
       return llvm::createStringError(
@@ -790,6 +1013,9 @@ llvm::Error offloadtest::Pipeline::validatePipelineKind() {
         "valid on a RayTracing pipeline.");
 
   if (HasComputeStage) {
+    if (ShadingRate != FragmentShadingRate::Rate1x1)
+      return llvm::createStringError(
+          "ShadingRate is only valid on a raster pipeline.");
     if (Shaders.size() > 1)
       return llvm::createStringError(
           "Compute Pipeline is only allowed to have Compute Shader.");

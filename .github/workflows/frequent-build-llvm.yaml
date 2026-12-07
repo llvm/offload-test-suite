@@ -1,0 +1,35 @@
+name: Frequent Build (LLVM)
+
+# Builds x64 and ARM64 LLVM/Clang distributions. Migrated x64 PR jobs
+# download the most recent successful build. ARM64 PR jobs still build
+# their own compilers.
+# See docs/frequent-builder.md.
+
+permissions:
+  contents: read
+
+on:
+  # No pull_request trigger: this runs on a self-hosted machine, and a fork
+  # PR must never execute there. Validate builder changes by dispatching
+  # this workflow against the branch.
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */2 * * *' # run every 2 hours
+
+jobs:
+  Build-Windows-X64:
+    uses: ./.github/workflows/build-llvm-callable.yaml
+    with:
+      OS: windows
+      Arch: x64
+      OffloadTest-branch: ${{ github.ref }}
+      LLVM-ExtraCMakeArgs: -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl
+
+  Build-Windows-ARM64:
+    uses: ./.github/workflows/build-llvm-callable.yaml
+    with:
+      OS: windows
+      Arch: arm64
+      OffloadTest-branch: ${{ github.ref }}
+      LLVM-ExtraCMakeArgs: >-
+        -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl
