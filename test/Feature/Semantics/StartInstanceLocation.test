@@ -93,9 +93,9 @@ Results:
 ...
 #--- end
 
-# SV_StartInstanceLocation: https://github.com/llvm/llvm-project/issues/212577
-# Not yet implemented in the Clang-DXC SPIRV or DXIL backend.
-# XFAIL: Clang
+# DXIL SV_Start*Location (sm_6_8 base vertex/instance) fails DXIL -> Metal IR
+# conversion: IRErrorCodeUnsupportedInstruction.
+# XFAIL: Metal
 
 # Driver bug https://gitlab.freedesktop.org/mesa/mesa/-/work_items/15865,
 # Lavapipe (llvmpipe) intermittently crashes (0xc0000005 / SIGSEGV, no output).
