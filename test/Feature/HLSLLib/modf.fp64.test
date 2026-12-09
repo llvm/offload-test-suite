@@ -1,0 +1,110 @@
+#--- source.hlsl
+
+StructuredBuffer<double4> In : register(t0);
+RWStructuredBuffer<double4> Out : register(u1);
+RWStructuredBuffer<double4> Whole : register(u2);
+
+[numthreads(1,1,1)]
+void main() {
+  double4 IP4;
+  Out[0] = modf(In[0], IP4);
+  Whole[0] = IP4;
+  double3 IP3;
+  double IP1;
+  Out[1] = double4(modf(In[1].xyz, IP3), modf(In[1].w, IP1));
+  Whole[1] = double4(IP3, IP1);
+  double2 IP2A, IP2B;
+  Out[2] = double4(modf(In[2].xy, IP2A), modf(In[2].zw, IP2B));
+  Whole[2] = double4(IP2A, IP2B);
+  Out[3] = modf(In[3], IP4);
+  Whole[3] = IP4;
+}
+
+//--- pipeline.yaml
+
+---
+Shaders:
+  - Stage: Compute
+    Entry: main
+Buffers:
+  - Name: In
+    Format: Float64
+    Stride: 32
+    Data: [ -16777217.75, 16777217.5, -0.25, 0.25,
+            -0.5, 1.5, 1099511627776.75, -1099511627776.875,
+            -4.5, 4.125, 7, -8,
+            0, -0, 16, -16 ]
+  - Name: Out
+    Format: Float64
+    Stride: 32
+    FillSize: 128
+    FillValue: 137
+  - Name: Whole
+    Format: Float64
+    Stride: 32
+    FillSize: 128
+    FillValue: 137
+  - Name: ExpectedOut
+    Format: Float64
+    Stride: 32
+    Data: [ -0.75, 0.5, -0.25, 0.25,
+            -0.5, 0.5, 0.75, -0.875,
+            -0.5, 0.125, 0, 0,
+            0, 0, 0, 0 ]
+  - Name: ExpectedWhole
+    Format: Float64
+    Stride: 32
+    Data: [ -16777217, 16777217, -0, 0,
+            -0, 1, 1099511627776, -1099511627776,
+            -4, 4, 7, -8,
+            0, -0, 16, -16 ]
+Results:
+  - Result: ReturnValue
+    Rule: BufferFloatEpsilon
+    Epsilon: 0
+    Actual: Out
+    Expected: ExpectedOut
+  - Result: OutParameter
+    Rule: BufferFloatEpsilon
+    Epsilon: 0
+    Actual: Whole
+    Expected: ExpectedWhole
+DescriptorSets:
+  - Resources:
+    - Name: In
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: Out
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+    - Name: Whole
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 2
+        Space: 0
+      VulkanBinding:
+        Binding: 2
+...
+#--- end
+
+# Unimplemented: https://github.com/llvm/llvm-project/issues/99136
+# XFAIL: Clang
+
+# Unimplemented: https://github.com/microsoft/DirectXShaderCompiler/issues/9208
+# XFAIL: DXC && DirectX
+
+# Crash: https://github.com/microsoft/DirectXShaderCompiler/issues/9207
+# UNSUPPORTED: DXC && Vulkan
+
+# REQUIRES: Double
+# RUN: split-file %s %t
+# RUN: %dxc_target -T cs_6_5 -Fo %t.o %t/source.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o

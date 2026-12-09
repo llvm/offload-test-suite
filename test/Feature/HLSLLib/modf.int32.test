@@ -1,0 +1,117 @@
+#--- pipeline.yaml
+
+---
+Shaders:
+  - Stage: Compute
+    Entry: main
+Buffers:
+  - Name: SignedIn
+    Format: Int32
+    Stride: 16
+    Data: [ -33554431, 33554431, -1, 0,
+            -16777217, 16777217, -123, 321,
+            -67108863, 67108863, -2, 2 ]
+  - Name: UnsignedIn
+    Format: UInt32
+    Stride: 16
+    Data: [ 33554431, 16777217, 0, 1,
+            67108863, 33554433, 123, 321,
+            16777219, 67108865, 2, 3 ]
+  - Name: SignedOut
+    Format: Int32
+    Stride: 16
+    FillSize: 48
+    FillValue: 137
+  - Name: SignedWhole
+    Format: Int32
+    Stride: 16
+    FillSize: 48
+    FillValue: 137
+  - Name: UnsignedOut
+    Format: UInt32
+    Stride: 16
+    FillSize: 48
+    FillValue: 137
+  - Name: UnsignedWhole
+    Format: UInt32
+    Stride: 16
+    FillSize: 48
+    FillValue: 137
+  - Name: ExpectedOut
+    Format: UInt32
+    Stride: 16
+    FillSize: 48
+Results:
+  - Result: SignedReturnValue
+    Rule: BufferExact
+    Actual: SignedOut
+    Expected: ExpectedOut
+  - Result: SignedOutParameter
+    Rule: BufferExact
+    Actual: SignedWhole
+    Expected: SignedIn
+  - Result: UnsignedReturnValue
+    Rule: BufferExact
+    Actual: UnsignedOut
+    Expected: ExpectedOut
+  - Result: UnsignedOutParameter
+    Rule: BufferExact
+    Actual: UnsignedWhole
+    Expected: UnsignedIn
+DescriptorSets:
+  - Resources:
+    - Name: SignedIn
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: UnsignedIn
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+    - Name: SignedOut
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 2
+        Space: 0
+      VulkanBinding:
+        Binding: 2
+    - Name: SignedWhole
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 3
+        Space: 0
+      VulkanBinding:
+        Binding: 3
+    - Name: UnsignedOut
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 4
+        Space: 0
+      VulkanBinding:
+        Binding: 4
+    - Name: UnsignedWhole
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 5
+        Space: 0
+      VulkanBinding:
+        Binding: 5
+...
+#--- end
+
+# Unimplemented: https://github.com/llvm/llvm-project/issues/99136
+# XFAIL: Clang
+
+# Bug: https://github.com/microsoft/DirectXShaderCompiler/issues/9205
+# XFAIL: DXC
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -DSIGNED=int -DUNSIGNED=uint -T cs_6_5 \
+# RUN:   -Fo %t.o %S/Inputs/modf-int.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o
