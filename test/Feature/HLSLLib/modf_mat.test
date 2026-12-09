@@ -130,7 +130,7 @@ DescriptorSets:
 # XFAIL: Clang
 
 # Bug: https://github.com/microsoft/DirectXShaderCompiler/issues/9206
-# XFAIL: DXC && DirectX
+# XFAIL: DXC && (DirectX || Metal)
 
 # RUN: split-file %s %t
 # RUN: %dxc_target -HV 2021 -T cs_6_5 -Fo %t.o %t/source.hlsl
