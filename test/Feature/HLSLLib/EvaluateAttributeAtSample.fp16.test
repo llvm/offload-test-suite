@@ -100,10 +100,6 @@ Results:
 ...
 #--- end
 
-# A basic 16-bit check; the vector sizes are covered by the fp32 test. Each
-# sample evaluates at the next sample, so returning the plain input (the value
-# at the current sample) fails.
-
 # Unimplemented https://github.com/llvm/llvm-project/issues/99109
 # XFAIL: Clang
 
