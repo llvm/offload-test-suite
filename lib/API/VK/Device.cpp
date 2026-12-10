@@ -1914,6 +1914,11 @@ public:
 
     llvm::SmallVector<const char *> EnabledDeviceExtensions;
 
+    if (isExtensionSupported(AvailableDeviceExtensions,
+                             VK_NV_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME))
+      EnabledDeviceExtensions.push_back(
+          VK_NV_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME);
+
 #ifdef VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME
     if (isExtensionSupported(AvailableDeviceExtensions,
                              VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME))
@@ -1964,6 +1969,17 @@ public:
           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR;
       FeaturesFragmentShaderBarycentric.pNext = Features.pNext;
       Features.pNext = &FeaturesFragmentShaderBarycentric;
+    }
+#endif
+#ifdef VK_EXT_SHADER_LONG_VECTOR_EXTENSION_NAME
+    const bool HasShaderLongVectorExt = isExtensionSupported(
+        AvailableDeviceExtensions, VK_EXT_SHADER_LONG_VECTOR_EXTENSION_NAME);
+    VkPhysicalDeviceShaderLongVectorFeaturesEXT FeaturesLongVector{};
+    if (HasShaderLongVectorExt) {
+      FeaturesLongVector.sType =
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_LONG_VECTOR_FEATURES_EXT;
+      FeaturesLongVector.pNext = Features.pNext;
+      Features.pNext = &FeaturesLongVector;
     }
 #endif
 #ifdef VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME
@@ -2126,6 +2142,17 @@ public:
             VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
       EnabledDeviceExtensions.push_back(
           VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+    }
+#endif
+#ifdef VK_EXT_SHADER_LONG_VECTOR_EXTENSION_NAME
+    if (HasShaderLongVectorExt) {
+      if (!FeaturesLongVector.longVector)
+        return llvm::createStringError(
+            std::errc::not_supported,
+            "Device advertises %s but reports longVector=0",
+            VK_EXT_SHADER_LONG_VECTOR_EXTENSION_NAME);
+      EnabledDeviceExtensions.push_back(
+          VK_EXT_SHADER_LONG_VECTOR_EXTENSION_NAME);
     }
 #endif
 #ifdef VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME
@@ -3650,6 +3677,21 @@ private:
         "APIMinorVersion",
         makeCapability<uint32_t>("APIMinorVersion",
                                  VK_API_VERSION_MINOR(Props.apiVersion))));
+
+    const auto SupportsSampledImage = [this](VkFormat Format) {
+      VkFormatProperties FormatProps;
+      vkGetPhysicalDeviceFormatProperties(PhysicalDevice, Format, &FormatProps);
+      return (FormatProps.optimalTilingFeatures &
+              VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+    };
+    Caps.insert(std::make_pair(
+        "R64UintSampledImage",
+        makeCapability<bool>("R64UintSampledImage",
+                             SupportsSampledImage(VK_FORMAT_R64_UINT))));
+    Caps.insert(std::make_pair(
+        "R64SintSampledImage",
+        makeCapability<bool>("R64SintSampledImage",
+                             SupportsSampledImage(VK_FORMAT_R64_SINT))));
 
 #define VULKAN_FLOAT_CONTROLS_FEATURE_BOOL(Name)                               \
   Caps.insert(std::make_pair(                                                  \

@@ -42,11 +42,15 @@
 
 #include "DXResources.h"
 
+#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Object/DXContainer.h"
+#include "llvm/Support/DynamicLibrary.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/Signals.h"
 
 #include "../Util.h"
@@ -3925,6 +3929,21 @@ llvm::Expected<offloadtest::SubmitResult> DXQueue::submit(
 llvm::Error offloadtest::initializeDX12Devices(
     const DeviceConfig Config,
     llvm::SmallVectorImpl<std::unique_ptr<Device>> &Devices) {
+#ifdef OFFLOADTEST_USE_WARP
+  static int ExecutableAnchor;
+  llvm::SmallString<256> WarpPath(
+      llvm::sys::fs::getMainExecutable(nullptr, &ExecutableAnchor));
+  llvm::sys::path::remove_filename(WarpPath);
+  llvm::sys::path::append(WarpPath, "WARP", "d3d10warp.dll");
+  std::string LoadError;
+  if (!llvm::sys::DynamicLibrary::getPermanentLibrary(WarpPath.c_str(),
+                                                      &LoadError)
+           .isValid())
+    return llvm::createStringError(std::errc::io_error,
+                                   "Failed to load WARP from '%s': %s",
+                                   WarpPath.c_str(), LoadError.c_str());
+#endif
+
 #ifdef _WIN32
   if (Config.EnableDebugLayer || Config.EnableValidationLayer) {
     ComPtr<ID3D12Debug1> Debug1;
