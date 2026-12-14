@@ -9,19 +9,30 @@ LLVM and DXC are built by two independent schedules:
 | `frequent-build-llvm.yaml`| LLVM/Clang | every 2 hours| `build-llvm-callable.yaml` |
 | `frequent-build-dxc.yaml` | DXC        | daily        | `build-dxc-callable.yaml`  |
 
+Both schedules publish Windows x64 and Windows ARM64 artifacts. All
+Qualcomm test jobs consume the ARM64 artifacts, including the PR jobs and
+the eight `windows-qc-*.yaml` schedules. These jobs build only the
+offload-test-suite tools from the test source, not LLVM or DXC.
+
 Test cells consume both through `test-callable.yaml`. A **test cell** is one
 entry in a `pr-matrix.yaml` job matrix, that is one SKU and test-target pair
 such as `(windows-intel, check-hlsl-d3d12)`. Each cell shows as one check on
 the PR.
 
 Migration is incremental. Today `pr-matrix.yaml` routes its default x64
-cells (`Exec-Tests-Windows`: `windows-intel` and `windows-nvidia`) this way,
-plus the `windows-amd` cells of the label-gated jobs (`Exec-Tests-Extra-AMD`
-and the `-DX-All-AMD`, `-VK-All-AMD` and `-Lavapipe-AMD` jobs); the warp,
-arm64, remaining `windows-nvidia` label-gated and macOS cells still build
-their own toolchain via `build-and-test-callable.yaml` with
-`SplitBuild: true`. So "PRs never build LLVM or DXC" below describes the end
-state, not the current one.
+cells (`Exec-Tests-Windows`: `windows-intel` and `windows-nvidia`, and
+`Exec-Tests-Windows-Lavapipe`: `windows-amd`) this way, plus the
+`windows-amd` cells of the label-gated jobs (`Exec-Tests-Extra-AMD` and the
+`-DX-All-AMD` and `-VK-All-AMD` jobs), plus all `windows-qc` cells. The x64
+WARP cells and the remaining `windows-nvidia` label-gated cells still use
+`build-and-test-callable.yaml` with `SplitBuild: true`. macOS cells also
+build their own compilers. So "PRs never build LLVM or DXC" below describes
+the end state, not the current one.
+
+The ARM64 WARP jobs keep their default and `test-warp` triggers. The
+Qualcomm GPU and Lavapipe jobs keep their existing `test-all`,
+`test-dx-all`, `test-vk-all`, and `test-lavapipe` triggers. The resolver also
+runs for `test-warp` when `disable-default-tests` is present.
 
 The two are separate for **failure isolation**: with a single builder, a
 broken LLVM `main` also withholds the DXC artifact, and vice versa. Split,
@@ -69,7 +80,7 @@ possibly-stale snapshot taken by the builder.
 
 | Label                   | Role |
 |-------------------------|------|
-| `hlsl-frequent-builder` | LLVM/Clang/DXC builds. No arch qualifier: in Phase 2 a single x64 box will produce both x64 and arm64 targets via cross-compile. |
+| `hlsl-frequent-builder` | x64 LLVM/Clang/DXC; ARM64 LLVM/Clang/DXC cross-builds. |
 | `hlsl-<sku>` (`windows-nvidia`, `windows-amd`, `windows-intel`, `windows-sw-rasterizer-x86_64`, `windows-qc`, `macos`) | Test execution against real hardware. |
 
 Machines are strictly one or the other. Because GitHub Actions schedules a
@@ -90,6 +101,27 @@ uploads one tarball per build config:
 - `hlsl-dist-<os>-<arch>`: the LLVM/Clang install prefix.
 - `hlsl-dxc-<os>-<arch>`: the DXC redistributable.
 
+For ARM64, the LLVM build first builds its code generators for x64. It then
+uses the ARM64 Visual Studio environment and `clang-cl` with the
+`aarch64-pc-windows-msvc` target. `LLVM_NATIVE_TOOL_DIR` selects the x64
+generators. The distribution contains ARM64 tools and libraries, not the
+x64 generators.
+
+The ARM64 DXC build also builds its code generators for x64 first. It
+then uses the ARM64 Visual Studio environment with x64 host tools.
+`LLVM_TABLEGEN` and `CLANG_TABLEGEN` select DXC's x64 generators.
+
+The DXC builder builds only the `dxc`, `dxv`, `dxcompiler`, and `dxildll`
+targets that it stages into the distribution.
+
+The builder needs the Visual Studio ARM64 C++ tools and the Windows SDK
+ARM64 libraries. DXC also needs the Visual Studio ARM64 ATL libraries.
+All four jobs use the existing `hlsl-frequent-builder` label.
+The LLVM jobs publish `hlsl-dist-windows-x64` and
+`hlsl-dist-windows-arm64` in the same workflow run, with three-day
+retention. The DXC jobs publish `hlsl-dxc-windows-x64` and
+`hlsl-dxc-windows-arm64` in their workflow run, with fourteen-day retention.
+
 These names are deliberately **stable**: they carry no build-config hash,
 so a PR can name the artifact it wants without knowing anything about how
 the scheduled run was configured.
@@ -100,17 +132,17 @@ supplies the first half. Successive scheduled builds all publish
 `hlsl-dist-windows-x64` without colliding. The one invariant this relies
 on is **at most one build job per `(OS, Arch)` per run**. Two jobs in the
 same run sharing an `(OS, Arch)` would collide, since `upload-artifact@v4`
-rejects duplicate names within a run. Phase 2's arm64 job is distinguished
-by `<arch>`.
+rejects duplicate names within a run. The ARM64 job has a distinct artifact
+name because `<arch>` differs.
 
 ### Choosing which build to consume
 
 PR test cells do not hardcode a run. `resolve-frequent-builds.yaml` queries
 the API for the newest successful run of each schedule and passes the two
-IDs to every cell as `LlvmRunId` and `DxcRunId`, so all cells in a PR test
-against one identical toolchain rather than some cells using one build and
-some another. It is a reusable workflow so `pr-matrix.yaml` and
-`validate-frequent-builder.yaml` resolve identically.
+IDs to every cell as `LlvmRunId` and `DxcRunId`, so all migrated cells in a
+PR use the same producer runs and select the artifact for their
+architecture. The Qualcomm schedules and `validate-frequent-builder.yaml`
+use the same resolver.
 
 The resolver accepts only `schedule` and `workflow_dispatch` runs
 originating from this repository, and neither event can be raised from a
@@ -149,6 +181,19 @@ Lit configuration is generated by the standalone CMake build. Test runners
 therefore do need CMake, Ninja and a host toolchain, which they already had
 under the previous model.
 
+On `windows-qc`, the runner uses the ARM64 Visual Studio environment and
+the downloaded ARM64 `clang-cl` and `clang-tidy`. CMake selects ARM64 WARP
+and Agility SDK binaries from the compiler architecture. The jobs install
+the Python test dependencies on the runner before building the suite.
+The Qualcomm schedules use `RelWithDebInfo` to match the LLVM libraries
+in the frequent distribution, rather than building separate Debug
+compilers.
+
+To check this path manually, dispatch `validate-frequent-builder.yaml`
+with `Arch=arm64` and `SKU=windows-qc`. Choose a Qualcomm GPU, WARP, or
+Lavapipe test target. Leave the run IDs blank to resolve the newest
+successful producer runs, or supply run IDs that contain ARM64 artifacts.
+
 ### Failure semantics
 
 A failed scheduled build does **not** affect PRs. Test cells resolve the
@@ -159,6 +204,10 @@ the whole matrix red. Because the two are separate, a broken LLVM
 silent from a PR's point of view: the distribution simply ages until
 someone notices the scheduled workflow is red. Treat both schedules as
 monitored workflows in their own right, not as PR signal.
+
+The resolver requires the whole workflow run to succeed for each schedule.
+If either architecture fails, migrated PR jobs keep using an older
+successful run of that schedule, even if only one architecture succeeds.
 
 Two further failure modes surface in a PR:
 

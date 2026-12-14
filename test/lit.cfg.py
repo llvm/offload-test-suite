@@ -187,8 +187,16 @@ def setDeviceFeatures(config, device, compiler):
         config.available_features.add("DerivativesInCompute")
 
     if device["API"] == "DirectX":
+        if device["Features"].get("WaveOps", False):
+            if (6, 5) <= HighestShaderModel:
+                config.available_features.add("WaveMultiPrefix")
+            if (6, 6) <= HighestShaderModel:
+                config.available_features.add("WaveSizeSelection")
         if device["Features"].get("ResourceBindingTier", 0) >= 3:
             config.available_features.add("ResourceBindingTier3")
+        # Tier 2 adds the shader instructions that take an LOD clamp.
+        if device["Features"].get("TiledResourcesTier", 0) >= 2:
+            config.available_features.add("LodClamp")
         if device["Features"].get("Native16BitShaderOpsSupported", False):
             config.available_features.add("Int16")
             config.available_features.add("Half")
@@ -200,6 +208,10 @@ def setDeviceFeatures(config, device, compiler):
             config.available_features.add("Int64GroupSharedAtomics")
         if device["Features"].get("AtomicInt64OnTypedResourceSupported", False):
             config.available_features.add("Int64TypedResourceAtomics")
+        config.available_features.add("SampleRateShading")
+        # D3D12 stores 64-bit texels as R32G32, which every device supports.
+        config.available_features.add("Int64TypedResources")
+        config.available_features.add("Int64SampledTextures")
         # Float32 atomic exchange on groupshared memory is core DXIL from
         # SM 6.0 on D3D12, with no separate capability bit to query.
         config.available_features.add("Float32GroupSharedAtomics")
@@ -207,6 +219,8 @@ def setDeviceFeatures(config, device, compiler):
             config.available_features.add("MeshShader")
         if device["Features"].get("BarycentricsSupported", False):
             config.available_features.add("Barycentrics")
+        if device["Features"].get("PSSpecifiedStencilRefSupported", False):
+            config.available_features.add("ShaderStencilRef")
         if (
             device["Features"].get("VariableShadingRateTier", "NotSupported")
             != "NotSupported"
@@ -229,10 +243,15 @@ def setDeviceFeatures(config, device, compiler):
             config.available_features.add("raytracing-pipeline")
 
     if device["API"] == "Metal":
+        config.available_features.add("WaveMultiPrefix")
         config.available_features.add("Int16")
         config.available_features.add("Int64")
         config.available_features.add("Half")
+        # Metal stores 64-bit texels as RG32Uint, which every device supports.
+        config.available_features.add("Int64TypedResources")
+        config.available_features.add("Int64SampledTextures")
         config.available_features.add("multi-viewport")
+        config.available_features.add("SampleRateShading")
         if device["Features"].get("MeshShader", False):
             config.available_features.add("MeshShader")
         if device["Features"].get("supportsRaytracing", False):
@@ -251,12 +270,25 @@ def setDeviceFeatures(config, device, compiler):
             config.available_features.add("Double")
         if device["Features"].get("shaderInt64", False):
             config.available_features.add("Int64")
+        if device["Features"].get("storageInputOutput16", False):
+            config.available_features.add("VulkanStorageInputOutput16")
+        if device["Features"].get("sampleRateShading", False):
+            config.available_features.add("SampleRateShading")
         if device["Features"].get("shaderSharedInt64Atomics", False):
             config.available_features.add("Int64GroupSharedAtomics")
         if device["Features"].get("shaderBufferInt64Atomics", False):
             config.available_features.add("VulkanInt64BufferAtomics")
         if device["Features"].get("shaderImageInt64Atomics", False):
             config.available_features.add("Int64TypedResourceAtomics")
+            # `Int64TypedResources` requires the `Int64ImageEXT` SPIR-V
+            # capability which is enabled by the `shaderImageInt64Atomics`
+            # Vulkan feature. See:
+            # https://github.khronos.org/Vulkan-Site/spec/latest/appendices/spirvenv.html
+            config.available_features.add("Int64TypedResources")
+        HasR64UintSampledImage = device["Features"].get("R64UintSampledImage", False)
+        HasR64SintSampledImage = device["Features"].get("R64SintSampledImage", False)
+        if HasR64UintSampledImage and HasR64SintSampledImage:
+            config.available_features.add("Int64SampledTextures")
         if device["Features"].get("shaderSharedFloat32Atomics", False):
             config.available_features.add("Float32GroupSharedAtomics")
         if device["Features"].get("shaderBufferFloat32Atomics", False):
@@ -265,6 +297,8 @@ def setDeviceFeatures(config, device, compiler):
             config.available_features.add("Barycentrics")
         if device["Features"].get("pipelineFragmentShadingRate", False):
             config.available_features.add("FragmentShadingRate")
+        if device["Features"].get("shaderResourceMinLod", False):
+            config.available_features.add("LodClamp")
         if device["Features"].get("runtimeDescriptorArray", False):
             config.available_features.add("VulkanRuntimeDescriptorArray")
         if device["Features"].get("descriptorBindingPartiallyBound", False):
@@ -281,10 +315,14 @@ def setDeviceFeatures(config, device, compiler):
         # Add supported extensions.
         for Extension in device["Extensions"]:
             config.available_features.add(Extension["ExtensionName"])
+            if Extension["ExtensionName"] == "VK_NV_shader_subgroup_partitioned":
+                config.available_features.add("WaveMultiPrefix")
             if Extension["ExtensionName"] == "VK_EXT_mesh_shader":
                 config.available_features.add("MeshShader")
             if Extension["ExtensionName"] == "VK_EXT_mutable_descriptor_type":
                 config.available_features.add("VulkanMutableDescriptorType")
+            if Extension["ExtensionName"] == "VK_EXT_shader_stencil_export":
+                config.available_features.add("ShaderStencilRef")
 
         if "VK_KHR_acceleration_structure" in config.available_features:
             config.available_features.add("acceleration-structure")
@@ -308,6 +346,20 @@ if ShouldSearchByGPUName:
     offloader_args.extend([f'-adapter-regex="{GPUName}"'])
 tools.append(
     ToolSubst("%offloader", command=FindTool("offloader"), extra_args=offloader_args)
+)
+tools.append(ToolSubst("%api_query", command=FindTool("api-query")))
+
+config.substitutions.append(("%python", '"%s"' % (sys.executable)))
+generate_test_groups_path = os.path.join(
+    config.offloadtest_src_root, "utils", "generate_test_groups.py"
+)
+# LLVM's launcher adds lit to sys.path
+lit_path = os.path.dirname(os.path.dirname(lit.__file__))
+tools.append(
+    ToolSubst(
+        "%generate_test_groups",
+        f'env PYTHONPATH="{lit_path}" "{sys.executable}" "{generate_test_groups_path}"',
+    )
 )
 
 ExtraCompilerArgs = []
@@ -431,8 +483,13 @@ if "llvmpipe" in target_device.get("Description", "").lower():
 
 # Expose the host CPU architecture so tests can gate on it (e.g. XFAIL a test
 # only when running on an ARM host).
-if platform.machine().lower() in ("arm64", "aarch64"):
+host_machine = platform.machine().lower()
+if host_machine in ("arm64", "aarch64"):
     config.available_features.add("host-arm64")
+elif host_machine in ("x86_64", "amd64", "x64"):
+    config.available_features.add("host-x86_64")
+elif host_machine in ("x86", "i386", "i486", "i586", "i686"):
+    config.available_features.add("host-x86")
 
 if os.path.exists(config.goldenimage_dir):
     config.substitutions.append(("%goldenimage_dir", config.goldenimage_dir))
