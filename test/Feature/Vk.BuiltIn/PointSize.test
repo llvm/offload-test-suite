@@ -53,10 +53,14 @@ static const uint2 Probes[8] = {
 
 float4 main(PSInput input) : SV_TARGET {
   uint2 pixel = (uint2)input.position.xy;
-  for (uint i = 0; i < 8; ++i) {
+  // Single store: storing inside the loop crashes the Clang SPIR-V backend
+  // (https://github.com/llvm/llvm-project/pull/246509).
+  uint Hit = 8;
+  for (uint i = 0; i < 8; ++i)
     if (all(pixel == Probes[i]))
-      Output[i] = 1;
-  }
+      Hit = i;
+  if (Hit < 8)
+    Output[Hit] = 1;
   return float4(1.0, 0.0, 0.0, 1.0);
 }
 
