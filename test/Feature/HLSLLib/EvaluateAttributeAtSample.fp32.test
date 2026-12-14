@@ -1,3 +1,9 @@
+# SV_SampleIndex makes the shader run per sample. Sample locations are not
+# portable, so each sample writes the values at its own position, read from a
+# sample-interpolated attribute, to Ref, and evaluates the attributes at the
+# next sample into Out. The 4x sample positions are distinct, so returning the
+# plain input (the value at the current sample) fails.
+
 #--- vertex.hlsl
 struct VSOutput {
   float4 Pos : SV_Position;
@@ -118,12 +124,6 @@ Results:
     Expected: Ref
 ...
 #--- end
-
-# SV_SampleIndex makes the shader run per sample. Sample locations are not
-# portable, so each sample writes the values at its own position, read from a
-# sample-interpolated attribute, to Ref, and evaluates the attributes at the
-# next sample into Out. The 4x sample positions are distinct, so returning the
-# plain input (the value at the current sample) fails.
 
 # Unimplemented https://github.com/llvm/llvm-project/issues/99109
 # XFAIL: Clang
