@@ -82,15 +82,10 @@ Results:
 ...
 #--- end
 
-# A basic 16-bit check; the vector sizes are covered by the fp32 test. The
-# offset is in 1/16th pixels from the pixel center, so x = 0.5 - 4/16 = 0.25,
-# and returning the plain input (0.5) fails.
-
 # Unimplemented https://github.com/llvm/llvm-project/issues/99111
 # XFAIL: Clang
 
-# DXC's SPIR-V backend emits InterpolateAt* on 16-bit floats, which is
-# invalid SPIR-V.
+# Bug: https://github.com/microsoft/DirectXShaderCompiler/issues/9180
 # XFAIL: DXC && Vulkan
 
 # REQUIRES: Half && SampleRateShading && (!Vulkan || VulkanStorageInputOutput16)

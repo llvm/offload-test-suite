@@ -1,3 +1,6 @@
+# Offsets are in 1/16th pixels from the pixel center, (0.5, 0.5). Every offset
+# is non-zero, so returning the plain input (the pixel center) fails.
+
 #--- vertex.hlsl
 struct VSOutput {
   float4 Pos : SV_Position;
@@ -96,9 +99,6 @@ Results:
     Expected: ExpectedOut
 ...
 #--- end
-
-# Offsets are in 1/16th pixels from the pixel center, (0.5, 0.5). Every offset
-# is non-zero, so returning the plain input (the pixel center) fails.
 
 # Unimplemented https://github.com/llvm/llvm-project/issues/99111
 # XFAIL: Clang
