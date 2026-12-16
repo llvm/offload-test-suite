@@ -84,11 +84,14 @@ DescriptorSets:
 #--- end
 
 # Bug: https://github.com/llvm/llvm-project/issues/191248
-# Bug: https://github.com/llvm/llvm-project/issues/235930
 # XFAIL: Clang && DirectX
 
-# Vulkan rejects double texture and typed buffer elements.
-# UNSUPPORTED: Vulkan
+# Unimplemented: https://github.com/llvm/llvm-project/issues/247251
+# XFAIL: Clang && Vulkan
+
+# DXC does not support fp64 typed resources on Vulkan
+# UNSUPPORTED: DXC && Vulkan
+
 # REQUIRES: Double
 
 # RUN: split-file %s %t
