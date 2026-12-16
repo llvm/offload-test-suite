@@ -88,6 +88,9 @@ Results:
 # Bug: https://github.com/microsoft/DirectXShaderCompiler/issues/9180
 # XFAIL: DXC && Vulkan
 
+# Bug: https://github.com/llvm/offload-test-suite/issues/1769
+# XFAIL: NV && DirectX
+
 # REQUIRES: Half && SampleRateShading && (!Vulkan || VulkanStorageInputOutput16)
 
 # RUN: split-file %s %t
