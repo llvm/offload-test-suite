@@ -1,3 +1,10 @@
+# A nointerpolation input holds the provoking vertex's value, and each vertex
+# has distinct values, so returning the plain input fails for the other two
+# vertices.
+
+# A constant-folded matrix is not applicable: the argument must be a pixel
+# shader input.
+
 #--- vertex.hlsl
 struct VSOutput {
   float4 Pos : SV_Position;
@@ -146,15 +153,11 @@ Results:
 ...
 #--- end
 
-# A nointerpolation input holds the provoking vertex's value, and each vertex
-# has distinct values, so returning the plain input fails for the other two
-# vertices.
-
-# A constant-folded matrix is not applicable: the argument must be a pixel
-# shader input.
-
 # Unimplemented https://github.com/llvm/llvm-project/issues/99201
 # XFAIL: Clang
+
+# Bug: https://github.com/llvm/offload-test-suite/issues/1798
+# XFAIL: Intel && DirectX
 
 # REQUIRES: SM_6_1 && Barycentrics
 

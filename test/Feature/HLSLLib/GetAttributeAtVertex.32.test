@@ -1,3 +1,7 @@
+# A nointerpolation input holds the provoking vertex's value, and each vertex
+# has distinct values, so returning the plain input fails for the other two
+# vertices.
+
 #--- vertex.hlsl
 struct VSOutput {
   float4 Pos : SV_Position;
@@ -126,10 +130,6 @@ Results:
     Expected: ExpectedOutU
 ...
 #--- end
-
-# A nointerpolation input holds the provoking vertex's value, and each vertex
-# has distinct values, so returning the plain input fails for the other two
-# vertices.
 
 # Unimplemented https://github.com/llvm/llvm-project/issues/99201
 # XFAIL: Clang

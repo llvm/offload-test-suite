@@ -82,12 +82,11 @@ Results:
 ...
 #--- end
 
-# A basic 16-bit check; the vector sizes are covered by the fp32 test. Each
-# vertex has a distinct value, so returning the plain input (the provoking
-# vertex's value) fails for the other two vertices.
-
 # Unimplemented https://github.com/llvm/llvm-project/issues/99201
 # XFAIL: Clang
+
+# Bug: https://github.com/llvm/offload-test-suite/issues/1769
+# XFAIL: NV && DirectX
 
 # REQUIRES: Half && Barycentrics && (!Vulkan || VulkanStorageInputOutput16)
 

@@ -110,12 +110,11 @@ Results:
 ...
 #--- end
 
-# A basic 16-bit check; the vector sizes are covered by the 32-bit test. Each
-# vertex has distinct values, so returning the plain input (the provoking
-# vertex's value) fails for the other two vertices.
-
 # Unimplemented https://github.com/llvm/llvm-project/issues/99201
 # XFAIL: Clang
+
+# Bug: https://github.com/llvm/offload-test-suite/issues/1797
+# XFAIL: WARP && DirectX
 
 # REQUIRES: Int16 && Barycentrics && (!Vulkan || VulkanStorageInputOutput16)
 
