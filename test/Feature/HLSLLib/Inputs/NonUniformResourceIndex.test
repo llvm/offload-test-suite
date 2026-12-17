@@ -1,0 +1,182 @@
+#--- common.hlsl
+
+// Check scalar, vector, and matrix values and scalar resource indices.
+// The drivers select the input buffer and the scalar type.
+
+typedef vector<TYPE, 4> Value4;
+
+StructuredBuffer<vector<INPUT_TYPE, 4> > In : register(INPUT_REGISTER);
+[[vk::binding(4)]]
+StructuredBuffer<uint> Resources[4] : register(t4);
+[[vk::binding(8)]]
+RWStructuredBuffer<uint4> OutIdentity : register(u0);
+[[vk::binding(9)]]
+RWStructuredBuffer<uint4> OutResources : register(u1);
+
+#--- source.hlsl
+
+#include "common.hlsl"
+
+uint4 check(Value4 Value) {
+  return uint4(
+      NonUniformResourceIndex(Value.x) == Value.x,
+      all(NonUniformResourceIndex(Value.xy) == Value.xy),
+      all(NonUniformResourceIndex(Value.xyz) == Value.xyz),
+      all(NonUniformResourceIndex(Value) == Value));
+}
+
+#include "main.hlsl"
+
+#--- matrix.hlsl
+
+#include "common.hlsl"
+
+typedef matrix<TYPE, MATRIX_ROWS, MATRIX_COLS> ValueMatrix;
+
+uint4 check(Value4 Input) {
+  ValueMatrix Value;
+  for (uint Row = 0; Row < MATRIX_ROWS; ++Row)
+    for (uint Column = 0; Column < MATRIX_COLS; ++Column) {
+      uint Component = Row * MATRIX_COLS + Column;
+      Value[Row][Column] = Input[Component % 4];
+    }
+
+  ValueMatrix Result = NonUniformResourceIndex(Value);
+  bool IdentityPassed = true;
+  for (uint Row = 0; Row < MATRIX_ROWS; ++Row)
+    for (uint Column = 0; Column < MATRIX_COLS; ++Column)
+      IdentityPassed &= Result[Row][Column] == Value[Row][Column];
+
+  uint2x2 Constant = NonUniformResourceIndex(uint2x2(0, 1, 2, 3));
+  bool ConstantPassed = all(Constant[0] == uint2(0, 1)) &&
+                        all(Constant[1] == uint2(2, 3));
+  return uint4(IdentityPassed, ConstantPassed, 1, 1);
+}
+
+#include "main.hlsl"
+
+#--- main.hlsl
+
+[numthreads(32, 1, 1)]
+void main(uint GI : SV_GroupIndex) {
+  // Check that the intrinsic preserves the input value and its components.
+  OutIdentity[GI] = check(Value4(In[0]));
+  uint4 Indices = (GI + uint4(0, 1, 2, 3)) % 4;
+  Value4 TypedIndices = Value4(Indices);
+  uint4 Passed;
+  
+  for (uint Component = 0; Component < 4; ++Component) {
+    // Check resource selection with indices that differ between threads.
+    uint Actual = Resources[
+        uint(NonUniformResourceIndex(TypedIndices[Component]))][0];
+    Passed[Component] = Actual == 100 * Indices[Component] + 17;
+  }
+  OutResources[GI] = Passed;
+}
+
+//--- pipeline.yaml
+
+---
+Shaders:
+  - Stage: Compute
+    Entry: main
+Buffers:
+  - Name: IntegerInputs
+    Format: Int32
+    Stride: 16
+    Data: [ -32768, 0, 2147483647, 65536 ]
+  - Name: FloatInputs
+    Format: Float32
+    Stride: 16
+    Data: [ -2.5, 0, 0.125, 127.75 ]
+  - Name: Integer64Inputs
+    Format: Int64
+    Stride: 32
+    Data: [ -4294967297, 0, 1099511627777, 9223372036854775807 ]
+  - Name: DoubleInputs
+    Format: Float64
+    Stride: 32
+    Data: [ -4294967296.5, 0, 1.0000000000000002, 4294967296.25 ]
+  - Name: Resources
+    Format: UInt32
+    Stride: 4
+    ArraySize: 4
+    Data:
+      - [ 17 ]
+      - [ 117 ]
+      - [ 217 ]
+      - [ 317 ]
+  - Name: OutIdentity
+    Format: UInt32
+    Stride: 16
+    FillSize: 512
+  - Name: OutResources
+    Format: UInt32
+    Stride: 16
+    FillSize: 512
+  - Name: ExpectedBuf
+    Format: UInt32
+    Stride: 16
+    FillSize: 512
+    FillValue: 1
+Results:
+  - Result: Identity
+    Rule: BufferExact
+    Actual: OutIdentity
+    Expected: ExpectedBuf
+  - Result: ResourceIndex
+    Rule: BufferExact
+    Actual: OutResources
+    Expected: ExpectedBuf
+DescriptorSets:
+  - Resources:
+    - Name: IntegerInputs
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: FloatInputs
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+    - Name: Integer64Inputs
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 2
+        Space: 0
+      VulkanBinding:
+        Binding: 2
+    - Name: DoubleInputs
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 3
+        Space: 0
+      VulkanBinding:
+        Binding: 3
+    - Name: Resources
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 4
+        Space: 0
+      VulkanBinding:
+        Binding: 4
+    - Name: OutIdentity
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 8
+    - Name: OutResources
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 9
+...

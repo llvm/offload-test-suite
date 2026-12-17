@@ -1,0 +1,11 @@
+# REQUIRES: Int64
+# Unimplemented: https://github.com/llvm/llvm-project/issues/99206
+# XFAIL: Clang
+
+# RUN: split-file %S/Inputs/NonUniformResourceIndex.test %t
+# RUN: %dxc_target -T cs_6_5 -DTYPE=int64_t -DINPUT_TYPE=int64_t \
+# RUN:   -DINPUT_REGISTER=t2 -Fo %t.o %t/source.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o
+# RUN: %dxc_target -T cs_6_5 -DTYPE=uint64_t -DINPUT_TYPE=int64_t \
+# RUN:   -DINPUT_REGISTER=t2 -Fo %t.o %t/source.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o
