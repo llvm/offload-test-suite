@@ -144,7 +144,8 @@ DescriptorSets:
         Binding: 2
 Results:
   - Result: Test
-    Rule: BufferExact
+    Rule: BufferFloatULP
+    ULPT: 0
     Actual: Out
     Expected: ExpectedOut
 ...
