@@ -10,28 +10,31 @@ StructuredBuffer<float4> SlopeY : register(t1);
 RWStructuredBuffer<float4> Out : register(u2);
 
 float4 main(float4 Position : SV_Position) : SV_Target {
-  // Each element is SlopeX * x + SlopeY * y, so its x derivative is its
-  // SlopeX value.
+  // Each element is SlopeX * x * y + SlopeY * y, so its fine x derivative is
+  // SlopeX * y, which differs between the quad's two rows. Each row writes its
+  // own results. A coarse derivative that uses one row's result for the whole
+  // quad would make the test fail.
   float X = Position.x;
   float Y = Position.y;
-  float3x2 F32 = ddx_fine(float3x2(SlopeX[0].xyz, SlopeX[1].xyz) * X +
+  float3x2 F32 = ddx_fine(float3x2(SlopeX[0].xyz, SlopeX[1].xyz) * X * Y +
                           float3x2(SlopeY[0].xyz, SlopeY[1].xyz) * Y);
-  float2x4 F24 = ddx_fine(float2x4(SlopeX[2], SlopeX[3]) * X +
+  float2x4 F24 = ddx_fine(float2x4(SlopeX[2], SlopeX[3]) * X * Y +
                           float2x4(SlopeY[2], SlopeY[3]) * Y);
-  float3x1 F31 = ddx_fine(float3x1(SlopeX[4].xyz) * X +
+  float3x1 F31 = ddx_fine(float3x1(SlopeX[4].xyz) * X * Y +
                           float3x1(SlopeY[4].xyz) * Y);
-  float4x4 F44 = ddx_fine(float4x4(SlopeX[5], SlopeX[6], SlopeX[7], SlopeX[8]) * X +
+  float4x4 F44 = ddx_fine(float4x4(SlopeX[5], SlopeX[6], SlopeX[7], SlopeX[8]) * X * Y +
                           float4x4(SlopeY[5], SlopeY[6], SlopeY[7], SlopeY[8]) * Y);
 
-  Out[0] = float4(F32[0], F32[1]);
-  Out[1] = float4(F32[2], 0.0, 0.0);
-  Out[2] = F24[0];
-  Out[3] = F24[1];
-  Out[4] = float4(F31[0], F31[1], F31[2], 0.0);
-  Out[5] = F44[0];
-  Out[6] = F44[1];
-  Out[7] = F44[2];
-  Out[8] = F44[3];
+  uint Row = (uint)Position.y * 9;
+  Out[Row] = float4(F32[0], F32[1]);
+  Out[Row + 1] = float4(F32[2], 0.0, 0.0);
+  Out[Row + 2] = F24[0];
+  Out[Row + 3] = F24[1];
+  Out[Row + 4] = float4(F31[0], F31[1], F31[2], 0.0);
+  Out[Row + 5] = F44[0];
+  Out[Row + 6] = F44[1];
+  Out[Row + 7] = F44[2];
+  Out[Row + 8] = F44[3];
   return 0;
 }
 
@@ -63,7 +66,7 @@ Buffers:
             0, 3, -0.25, 0,
             2, -1, 4, 0.5,
             -0.5, 10.5, -3, 1,
-            6000, -6000, 0.75, 0,
+            4000, -4000, 0.75, 0,
             1, 2, 3, 4,
             -1, -2, -3, -4,
             0.5, 0.25, 0, -0.5,
@@ -75,7 +78,7 @@ Buffers:
             0.5, -4, 1, 0,
             -1, 3, 0, 2,
             0.25, -0.5, 6, -2,
-            -6000, 6000, 1.5, 0,
+            -4000, 4000, 1.5, 0,
             4, 3, 2, 1,
             0, -0.5, 0.5, 1,
             -2, 2, -0.75, 10,
@@ -83,19 +86,28 @@ Buffers:
   - Name: Out
     Format: Float32
     Stride: 16
-    FillSize: 144
+    FillSize: 288
   - Name: ExpectedOut
     Format: Float32
     Stride: 16
-    Data: [ 1, -2, 0.5, 0,
-            3, -0.25, 0, 0,
-            2, -1, 4, 0.5,
-            -0.5, 10.5, -3, 1,
-            6000, -6000, 0.75, 0,
-            1, 2, 3, 4,
-            -1, -2, -3, -4,
-            0.5, 0.25, 0, -0.5,
-            8, -8, 16, 0.125 ]
+    Data: [ 0.5, -1, 0.25, 0,
+            1.5, -0.125, 0, 0,
+            1, -0.5, 2, 0.25,
+            -0.25, 5.25, -1.5, 0.5,
+            2000, -2000, 0.375, 0,
+            0.5, 1, 1.5, 2,
+            -0.5, -1, -1.5, -2,
+            0.25, 0.125, 0, -0.25,
+            4, -4, 8, 0.0625,
+            1.5, -3, 0.75, 0,
+            4.5, -0.375, 0, 0,
+            3, -1.5, 6, 0.75,
+            -0.75, 15.75, -4.5, 1.5,
+            6000, -6000, 1.125, 0,
+            1.5, 3, 4.5, 6,
+            -1.5, -3, -4.5, -6,
+            0.75, 0.375, 0, -0.75,
+            12, -12, 24, 0.1875 ]
 Bindings:
   VertexBuffer: VertexData
   VertexAttributes:
