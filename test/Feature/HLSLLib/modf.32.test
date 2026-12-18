@@ -1,0 +1,101 @@
+#--- source.hlsl
+
+StructuredBuffer<float4> In : register(t0);
+RWStructuredBuffer<float4> Out : register(u1);
+RWStructuredBuffer<float4> Whole : register(u2);
+
+[numthreads(1,1,1)]
+void main() {
+  float4 IP4;
+  Out[0] = modf(In[0], IP4);
+  Whole[0] = IP4;
+  float3 IP3;
+  float IP1;
+  Out[1] = float4(modf(In[1].xyz, IP3), modf(In[1].w, IP1));
+  Whole[1] = float4(IP3, IP1);
+  float2 IP2A, IP2B;
+  Out[2] = float4(modf(In[2].xy, IP2A), modf(In[2].zw, IP2B));
+  Whole[2] = float4(IP2A, IP2B);
+  Out[3] = modf(In[3], IP4);
+  Whole[3] = IP4;
+}
+
+//--- pipeline.yaml
+
+---
+Shaders:
+  - Stage: Compute
+    Entry: main
+Buffers:
+  - Name: In
+    Format: Float32
+    Stride: 16
+    Data: [ -2.75, -1.5, -0.25, 0.25,
+            0.5, 1.5, 2.75, -3.875,
+            -4.5, 4.125, 7, -8,
+            0, -0, 16, -16 ]
+  - Name: Out
+    Format: Float32
+    Stride: 16
+    FillSize: 64
+  - Name: Whole
+    Format: Float32
+    Stride: 16
+    FillSize: 64
+  - Name: ExpectedOut
+    Format: Float32
+    Stride: 16
+    Data: [ -0.75, -0.5, -0.25, 0.25,
+            0.5, 0.5, 0.75, -0.875,
+            -0.5, 0.125, 0, 0,
+            0, 0, 0, 0 ]
+  - Name: ExpectedWhole
+    Format: Float32
+    Stride: 16
+    Data: [ -2, -1, -0, 0,
+            0, 1, 2, -3,
+            -4, 4, 7, -8,
+            0, -0, 16, -16 ]
+Results:
+  - Result: ReturnValue
+    Rule: BufferFloatEpsilon
+    Epsilon: 0
+    Actual: Out
+    Expected: ExpectedOut
+  - Result: OutParameter
+    Rule: BufferFloatEpsilon
+    Epsilon: 0
+    Actual: Whole
+    Expected: ExpectedWhole
+DescriptorSets:
+  - Resources:
+    - Name: In
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: Out
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+    - Name: Whole
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 2
+        Space: 0
+      VulkanBinding:
+        Binding: 2
+...
+#--- end
+
+# Unimplemented: https://github.com/llvm/llvm-project/issues/99136
+# XFAIL: Clang
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -T cs_6_5 -Fo %t.o %t/source.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o
