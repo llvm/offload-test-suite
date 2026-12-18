@@ -21,6 +21,7 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/MathExtras.h"
+#include "llvm/Support/TimeProfiler.h"
 
 #include "../Util.h"
 
@@ -683,6 +684,80 @@ static bool isExtensionSupported(
   return false;
 }
 
+#ifdef VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME
+static constexpr VkStructureType ComputeShaderDerivativesType =
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR;
+#endif
+static constexpr VkStructureType ShaderMaximalReconvergenceType =
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
+
+namespace {
+
+struct VulkanQuadFeatures {
+#ifdef VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME
+  VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR ComputeDerivatives{};
+#endif
+  VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR MaximalReconvergence{};
+  VkPhysicalDeviceShaderQuadControlFeaturesKHR QuadControl{};
+
+  VulkanQuadFeatures(
+      VkPhysicalDevice PhysicalDevice,
+      const llvm::SmallVector<VkExtensionProperties, 0> &Extensions) {
+    VkPhysicalDeviceFeatures2 Features{};
+    Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+#ifdef VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME
+    if (isExtensionSupported(
+            Extensions, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME)) {
+      ComputeDerivatives.sType = ComputeShaderDerivativesType;
+      ComputeDerivatives.pNext = Features.pNext;
+      Features.pNext = &ComputeDerivatives;
+    }
+#endif
+    if (isExtensionSupported(
+            Extensions, VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME)) {
+      MaximalReconvergence.sType = ShaderMaximalReconvergenceType;
+      MaximalReconvergence.pNext = Features.pNext;
+      Features.pNext = &MaximalReconvergence;
+    }
+    if (isExtensionSupported(Extensions,
+                             VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME)) {
+      QuadControl.sType =
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR;
+      QuadControl.pNext = Features.pNext;
+      Features.pNext = &QuadControl;
+    }
+    vkGetPhysicalDeviceFeatures2(PhysicalDevice, &Features);
+  }
+
+  void enable(VkPhysicalDeviceFeatures2 &Features,
+              llvm::SmallVectorImpl<const char *> &Extensions,
+              bool HasVulkan12) {
+#ifdef VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME
+    if (ComputeDerivatives.computeDerivativeGroupQuads) {
+      ComputeDerivatives.computeDerivativeGroupLinear = VK_FALSE;
+      ComputeDerivatives.pNext = Features.pNext;
+      Features.pNext = &ComputeDerivatives;
+      Extensions.push_back(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+    }
+#endif
+    if (MaximalReconvergence.shaderMaximalReconvergence) {
+      MaximalReconvergence.pNext = Features.pNext;
+      Features.pNext = &MaximalReconvergence;
+      Extensions.push_back(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME);
+    }
+    if (QuadControl.shaderQuadControl &&
+        MaximalReconvergence.shaderMaximalReconvergence) {
+      QuadControl.pNext = Features.pNext;
+      Features.pNext = &QuadControl;
+      Extensions.push_back(VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME);
+      if (!HasVulkan12)
+        Extensions.push_back(VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME);
+    }
+  }
+};
+
+} // namespace
+
 static VkAttachmentLoadOp getVkLoadOp(offloadtest::LoadAction Action) {
   switch (Action) {
   case offloadtest::LoadAction::Load:
@@ -967,6 +1042,7 @@ public:
   }
 
   llvm::Error waitForCompletion(uint64_t SignalValue) override {
+    const llvm::TimeTraceScope Scope("WaitForCompletion", "Vulkan");
     VkSemaphoreWaitInfo WaitInfo = {};
     WaitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
     WaitInfo.semaphoreCount = 1;
@@ -1971,6 +2047,17 @@ public:
       Features.pNext = &FeaturesFragmentShaderBarycentric;
     }
 #endif
+#ifdef VK_EXT_SHADER_LONG_VECTOR_EXTENSION_NAME
+    const bool HasShaderLongVectorExt = isExtensionSupported(
+        AvailableDeviceExtensions, VK_EXT_SHADER_LONG_VECTOR_EXTENSION_NAME);
+    VkPhysicalDeviceShaderLongVectorFeaturesEXT FeaturesLongVector{};
+    if (HasShaderLongVectorExt) {
+      FeaturesLongVector.sType =
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_LONG_VECTOR_FEATURES_EXT;
+      FeaturesLongVector.pNext = Features.pNext;
+      Features.pNext = &FeaturesLongVector;
+    }
+#endif
 #ifdef VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME
     const bool HasFragmentShadingRateExt = isExtensionSupported(
         AvailableDeviceExtensions, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
@@ -2059,6 +2146,9 @@ public:
 
     vkGetPhysicalDeviceFeatures2(PhysicalDevice, &Features);
 
+    VulkanQuadFeatures QuadFeatures(PhysicalDevice, AvailableDeviceExtensions);
+    QuadFeatures.enable(Features, EnabledDeviceExtensions, HasVulkan12);
+
     // For every extension chained above we verify that its gating feature bool
     // came back true; if it didn't, return a descriptive error rather than
     // letting vkCreateDevice raise the generic VK_ERROR_FEATURE_NOT_PRESENT.
@@ -2131,6 +2221,17 @@ public:
             VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
       EnabledDeviceExtensions.push_back(
           VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+    }
+#endif
+#ifdef VK_EXT_SHADER_LONG_VECTOR_EXTENSION_NAME
+    if (HasShaderLongVectorExt) {
+      if (!FeaturesLongVector.longVector)
+        return llvm::createStringError(
+            std::errc::not_supported,
+            "Device advertises %s but reports longVector=0",
+            VK_EXT_SHADER_LONG_VECTOR_EXTENSION_NAME);
+      EnabledDeviceExtensions.push_back(
+          VK_EXT_SHADER_LONG_VECTOR_EXTENSION_NAME);
     }
 #endif
 #ifdef VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME
@@ -2548,6 +2649,7 @@ public:
   llvm::Expected<std::unique_ptr<PipelineState>>
   createPipelineCs(llvm::StringRef Name, const BindingsDesc &BindingsDesc,
                    ShaderContainer CS) override {
+    const llvm::TimeTraceScope Scope("CreatePipeline", "Vulkan compute");
     auto CSModOrErr = createShaderModule(CS.Shader, "compute");
     if (!CSModOrErr)
       return CSModOrErr.takeError();
@@ -2652,6 +2754,7 @@ public:
   createTraditionalRasterPipeline(
       llvm::StringRef Name, const BindingsDesc &BindingsDesc,
       const TraditionalRasterPipelineCreateDesc &Desc) override {
+    const llvm::TimeTraceScope Scope("CreatePipeline", "Vulkan raster");
     assert(Desc.ViewportCount > 0 &&
            Desc.ViewportCount <= offloadtest::MaxViewports);
     if (auto Err =
@@ -2977,6 +3080,7 @@ public:
   llvm::Expected<std::unique_ptr<PipelineState>> createMeshShaderRasterPipeline(
       llvm::StringRef Name, const BindingsDesc &BindingsDesc,
       const MeshShaderRasterPipelineCreateDesc &Desc) override {
+    const llvm::TimeTraceScope Scope("CreatePipeline", "Vulkan mesh");
     if (auto Err =
             validateVulkanSampleCount(Desc.SampleCount, "Pipeline SampleCount"))
       return Err;
@@ -3656,6 +3760,25 @@ private:
         makeCapability<uint32_t>("APIMinorVersion",
                                  VK_API_VERSION_MINOR(Props.apiVersion))));
 
+    VulkanQuadFeatures QuadFeatures(PhysicalDevice, DeviceExtensions);
+#define VULKAN_QUAD_FEATURE_BOOL(Name, Field)                                  \
+  Caps.insert(std::make_pair(                                                  \
+      #Name, makeCapability<bool>(#Name, QuadFeatures.Field.Name)));
+    const auto SupportsSampledImage = [this](VkFormat Format) {
+      VkFormatProperties FormatProps;
+      vkGetPhysicalDeviceFormatProperties(PhysicalDevice, Format, &FormatProps);
+      return (FormatProps.optimalTilingFeatures &
+              VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+    };
+    Caps.insert(std::make_pair(
+        "R64UintSampledImage",
+        makeCapability<bool>("R64UintSampledImage",
+                             SupportsSampledImage(VK_FORMAT_R64_UINT))));
+    Caps.insert(std::make_pair(
+        "R64SintSampledImage",
+        makeCapability<bool>("R64SintSampledImage",
+                             SupportsSampledImage(VK_FORMAT_R64_SINT))));
+
 #define VULKAN_FLOAT_CONTROLS_FEATURE_BOOL(Name)                               \
   Caps.insert(std::make_pair(                                                  \
       #Name, makeCapability<bool>(#Name, FloatControlProp.Name)));
@@ -4258,6 +4381,7 @@ public:
   }
 
   llvm::Error createResources(Pipeline &P, InvocationState &IS) {
+    const llvm::TimeTraceScope Scope("CreateResources", "Vulkan");
     for (auto &D : P.Sets) {
       for (auto &R : D.Resources) {
         if (R.isAccelerationStructure()) {
@@ -4315,6 +4439,8 @@ public:
   }
 
   llvm::Error createDescriptorPool(Pipeline &P, InvocationState &IS) {
+    const llvm::TimeTraceScope Scope("PrepareCommands",
+                                     "Vulkan descriptor pool");
 
     constexpr VkDescriptorType DescriptorTypes[] = {
         VK_DESCRIPTOR_TYPE_SAMPLER,
@@ -4408,6 +4534,8 @@ public:
   }
 
   llvm::Error createDescriptorSets(Pipeline &P, InvocationState &IS) {
+    const llvm::TimeTraceScope Scope("PrepareCommands",
+                                     "Vulkan descriptor sets");
     if (P.Sets.size() == 0)
       return llvm::Error::success();
 
@@ -5035,6 +5163,7 @@ public:
   }
 
   llvm::Error createCommands(Pipeline &P, InvocationState &IS) {
+    const llvm::TimeTraceScope Scope("PrepareCommands", "Vulkan execution");
     for (auto &R : IS.Resources)
       copyResourceDataToDevice(IS, R);
 
@@ -5152,6 +5281,7 @@ public:
   }
 
   llvm::Error readBackData(Pipeline &P, InvocationState &IS) {
+    const llvm::TimeTraceScope Scope("Readback", "Vulkan");
     uint32_t BufIdx = 0;
     for (auto &S : P.Sets) {
       for (int I = 0, E = S.Resources.size(); I < E; ++I, ++BufIdx) {
@@ -5214,6 +5344,7 @@ public:
   }
 
   void cleanup(InvocationState &IS) {
+    const llvm::TimeTraceScope Scope("Cleanup", "Vulkan");
     // Wait for all in-flight submissions to complete before destroying
     // resources. On the happy path the caller already waited, but this
     // handles early-return error paths.
@@ -5506,7 +5637,10 @@ public:
     llvm::outs() << "Memory buffers created.\n";
     // No explicit wait: the next submit's GPU-side timeline semaphore
     // dependency ensures the copy completes before the dispatch runs.
-    auto CopyResult = GraphicsQueue.submit(std::move(State.CB));
+    auto CopyResult = [&] {
+      const llvm::TimeTraceScope Scope("SubmitUploads", "Vulkan");
+      return GraphicsQueue.submit(std::move(State.CB));
+    }();
     if (!CopyResult)
       return CopyResult.takeError();
     llvm::outs() << "Executed copy command buffer.\n";
@@ -5527,7 +5661,10 @@ public:
     if (auto Err = createCommands(P, State))
       return Err;
     llvm::outs() << "Commands created.\n";
-    auto DispatchResult = GraphicsQueue.submit(std::move(State.CB));
+    auto DispatchResult = [&] {
+      const llvm::TimeTraceScope Scope("SubmitExecution", "Vulkan");
+      return GraphicsQueue.submit(std::move(State.CB));
+    }();
     if (!DispatchResult)
       return DispatchResult.takeError();
     llvm::outs() << "Executed compute command buffer.\n";
@@ -5880,6 +6017,7 @@ llvm::Error VKComputeEncoder::batchBuildAS(llvm::ArrayRef<ASBuildItem> Items) {
 llvm::Expected<std::unique_ptr<PipelineState>>
 VulkanDevice::createPipelineRT(llvm::StringRef Name, const BindingsDesc &BD,
                                const RayTracingPipelineCreateDesc &Desc) {
+  const llvm::TimeTraceScope Scope("CreatePipeline", "Vulkan ray tracing");
   if (!HasRTPipelineSupport)
     return llvm::createStringError(
         std::errc::not_supported,
@@ -6008,6 +6146,8 @@ VulkanDevice::createPipelineRT(llvm::StringRef Name, const BindingsDesc &BD,
 llvm::Expected<std::unique_ptr<ShaderBindingTable>>
 VulkanDevice::createShaderBindingTable(const PipelineState &PSO,
                                        const ShaderBindingTableDesc &Desc) {
+  const llvm::TimeTraceScope Scope("PrepareCommands",
+                                   "Vulkan shader binding table");
   if (!HasRTPipelineSupport)
     return llvm::createStringError(
         std::errc::not_supported,
@@ -6189,6 +6329,7 @@ llvm::Error VKComputeEncoder::dispatchRays(const PipelineState &PSO,
 
 llvm::Expected<offloadtest::SubmitResult> VulkanQueue::submit(
     llvm::SmallVector<std::unique_ptr<offloadtest::CommandBuffer>> CBs) {
+  const llvm::TimeTraceScope Scope("Submit", "Vulkan");
   // Non-blocking: query how far the GPU has progressed and release
   // command buffers from completed submissions.
   {
@@ -6254,6 +6395,7 @@ llvm::Expected<offloadtest::SubmitResult> VulkanQueue::submit(
 llvm::Error offloadtest::initializeVulkanDevices(
     const DeviceConfig Config,
     llvm::SmallVectorImpl<std::unique_ptr<Device>> &Devices) {
+  const llvm::TimeTraceScope Scope("InitializeBackend", "Vulkan");
   // Request the highest supported API version
   uint32_t ApiVersion = 0;
   vkEnumerateInstanceVersion(&ApiVersion);

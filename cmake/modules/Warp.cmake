@@ -12,7 +12,7 @@ function(setup_warp version)
   guess_nuget_arch(NUGET_ARCH)
 
   if (version STREQUAL "LKG")
-    set(version "1.0.19")
+    set(version "1.0.23")
     set(version_description "Latest Known Good for ${NUGET_ARCH} (${version})")
   else ()
     set(version_description "Custom (${version})")
@@ -39,30 +39,24 @@ function(setup_warp version)
     message(FATAL_ERROR "Requested version of WARP does not support current architecture (or it was packaged in a way we don't handle).")
   endif()
 
-  file(MAKE_DIRECTORY "${LLVM_RUNTIME_OUTPUT_INTDIR}")
+  set(warp_runtime_dir "${LLVM_RUNTIME_OUTPUT_INTDIR}/WARP")
+  file(MAKE_DIRECTORY "${warp_runtime_dir}")
+  file(REMOVE "${LLVM_RUNTIME_OUTPUT_INTDIR}/d3d10warp.dll")
   foreach(FILE ${LIBS})
     get_filename_component(FILENAME ${FILE} NAME)
-    file(COPY_FILE ${FILE} "${LLVM_RUNTIME_OUTPUT_INTDIR}/${FILENAME}")
+    file(COPY_FILE ${FILE} "${warp_runtime_dir}/${FILENAME}")
   endforeach()
 
-  # Install the WARP DLLs into the offload-tools component so they ride
-  # alongside offloader.exe in the SplitBuild install prefix. Without
-  # this, the test runner's offloader.exe has no d3d10warp.dll next to
-  # it, Windows falls back to the OS-shipped system WARP, and tests
-  # exercising newer WARP features (e.g. native 16-bit cbuffer support)
-  # fail. We install from LLVM_RUNTIME_OUTPUT_INTDIR (where COPY_FILE
-  # just placed them) rather than the original LIBS paths, since the
-  # NuGet extract dir under CMAKE_CURRENT_BINARY_DIR is removed below.
-  # Filtering by *.dll skips PDBs from the install image.
+  # WARP 1.0.23 requires the DLL outside the executable directory.
   set(WARP_INSTALL_LIBS "")
   foreach(FILE ${LIBS})
     if (FILE MATCHES "\\.dll$")
       get_filename_component(FILENAME ${FILE} NAME)
-      list(APPEND WARP_INSTALL_LIBS "${LLVM_RUNTIME_OUTPUT_INTDIR}/${FILENAME}")
+      list(APPEND WARP_INSTALL_LIBS "${warp_runtime_dir}/${FILENAME}")
     endif()
   endforeach()
   install(FILES ${WARP_INSTALL_LIBS}
-    DESTINATION bin
+    DESTINATION "${LLVM_TOOLS_INSTALL_DIR}/WARP"
     COMPONENT offload-tools)
 
   file(REMOVE_RECURSE "${CMAKE_CURRENT_BINARY_DIR}/warp")
