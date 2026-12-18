@@ -19,15 +19,8 @@ entry in a `pr-matrix.yaml` job matrix, that is one SKU and test-target pair
 such as `(windows-intel, check-hlsl-d3d12)`. Each cell shows as one check on
 the PR.
 
-Migration is incremental. Today `pr-matrix.yaml` routes its default x64
-cells (`Exec-Tests-Windows`: `windows-intel` and `windows-nvidia`, and
-`Exec-Tests-Windows-Lavapipe`: `windows-amd`) this way, plus the
-`windows-amd` cells of the label-gated jobs (`Exec-Tests-Extra-AMD` and the
-`-DX-All-AMD` and `-VK-All-AMD` jobs), plus all `windows-qc` cells. The x64
-WARP cells and the remaining `windows-nvidia` label-gated cells still use
-`build-and-test-callable.yaml` with `SplitBuild: true`. macOS cells also
-build their own compilers. So "PRs never build LLVM or DXC" below describes
-the end state, not the current one.
+All Windows test cells in `pr-matrix.yaml` use `test-callable.yaml`.
+macOS PR jobs still build their own compilers.
 
 The ARM64 WARP jobs keep their default and `test-warp` triggers. The
 Qualcomm GPU and Lavapipe jobs keep their existing `test-all`,
@@ -42,11 +35,13 @@ project moves. Over a recent week `llvm/llvm-project` `main` took about
 0.1, so rebuilding DXC every two hours would nearly always reproduce the
 same binaries.
 
-PRs never build LLVM or DXC. The schedules publish the distribution as
-artifacts; PR test cells resolve the newest successful run of each
-schedule on `main` and download from it. Decoupling the build from the PR
+Windows PR test cells never build LLVM or DXC. The schedules publish the
+distribution as artifacts; Windows PR test cells resolve the newest
+successful run of each schedule on `main` and download from it.
+Decoupling the compiler builds from the Windows PR tests
 means a broken LLVM or DXC `main` no longer blocks PR signal (cells keep
-using the last good distribution), and no PR ever waits on a compile.
+using the last good distribution). These tests build only the offload
+test-suite tools, not LLVM or DXC.
 
 The trade-off is that PRs test against a toolchain up to one schedule
 interval old, and a PR that changes the build configuration itself (for
