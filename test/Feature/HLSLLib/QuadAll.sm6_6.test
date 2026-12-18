@@ -68,9 +68,6 @@ DescriptorSets:
 
 # REQUIRES: ComputeDerivativeGroupQuads
 
-# Bug: https://github.com/llvm/offload-test-suite/issues/1164
-# XFAIL: Metal
-
 # RUN: split-file %s %t
 # RUN: %dxc_target -T cs_6_6 \
 # RUN:   %if Vulkan %{ \
