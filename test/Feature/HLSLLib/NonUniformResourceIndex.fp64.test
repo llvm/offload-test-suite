@@ -1,0 +1,8 @@
+# REQUIRES: Double
+# Unimplemented: https://github.com/llvm/llvm-project/issues/99206
+# XFAIL: Clang
+
+# RUN: split-file %S/Inputs/NonUniformResourceIndex.test %t
+# RUN: %dxc_target -T cs_6_5 -DTYPE=double -DINPUT_TYPE=double \
+# RUN:   -DINPUT_REGISTER=t3 -Fo %t.o %t/source.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o
