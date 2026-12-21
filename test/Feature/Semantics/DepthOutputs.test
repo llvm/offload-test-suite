@@ -164,11 +164,6 @@ Results:
 # Centroid SV_Position satisfies conservative-depth validation while keeping
 # the vertex/pixel signatures aligned for DirectX stage linkage.
 
-# Unimplimented: https://github.com/llvm/llvm-project/issues/136978
-# Unimplimented: https://github.com/llvm/llvm-project/issues/212551
-# Unimplimented: https://github.com/llvm/llvm-project/issues/212560
-# XFAIL: Clang
-
 # Driver bug https://gitlab.freedesktop.org/mesa/mesa/-/work_items/15865,
 # Lavapipe (llvmpipe) intermittently crashes (0xc0000005 / SIGSEGV, no output).
 # UNSUPPORTED: Lavapipe
