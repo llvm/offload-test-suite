@@ -42,12 +42,17 @@
 
 #include "DXResources.h"
 
+#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Object/DXContainer.h"
+#include "llvm/Support/DynamicLibrary.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/Signals.h"
+#include "llvm/Support/TimeProfiler.h"
 
 #include "../Util.h"
 
@@ -692,6 +697,7 @@ public:
   uint64_t getFenceValue() override { return Fence->GetCompletedValue(); }
 
   llvm::Error waitForCompletion(uint64_t SignalValue) override {
+    const llvm::TimeTraceScope Scope("WaitForCompletion", "DirectX");
     if (Fence->GetCompletedValue() >= SignalValue)
       return llvm::Error::success();
 
@@ -1713,6 +1719,7 @@ public:
   llvm::Expected<std::unique_ptr<PipelineState>>
   createPipelineCs(llvm::StringRef Name, const BindingsDesc &BndDesc,
                    ShaderContainer CS) override {
+    const llvm::TimeTraceScope Scope("CreatePipeline", "DirectX compute");
     ComPtr<ID3D12RootSignature> RootSig;
     llvm::SmallVector<RootSignatureLayout> Layout;
     if (auto Err = createRootSignature(Name, BndDesc, CS,
@@ -1744,6 +1751,7 @@ public:
   createTraditionalRasterPipeline(
       llvm::StringRef Name, const BindingsDesc &BndDesc,
       const TraditionalRasterPipelineCreateDesc &Desc) override {
+    const llvm::TimeTraceScope Scope("CreatePipeline", "DirectX raster");
     assert(Desc.RTFormats.size() <= 8);
 
     auto ShadingRateOrErr = getDXShadingRate(Device.Get(), Desc.ShadingRate);
@@ -1825,6 +1833,7 @@ public:
   llvm::Expected<std::unique_ptr<PipelineState>> createMeshShaderRasterPipeline(
       llvm::StringRef Name, const BindingsDesc &BindingsDesc,
       const MeshShaderRasterPipelineCreateDesc &Desc) override {
+    const llvm::TimeTraceScope Scope("CreatePipeline", "DirectX mesh");
     assert(Desc.RTFormats.size() <= 8);
 
     auto ShadingRateOrErr = getDXShadingRate(Device.Get(), Desc.ShadingRate);
@@ -1924,6 +1933,7 @@ public:
   llvm::Expected<std::unique_ptr<PipelineState>>
   createPipelineRT(llvm::StringRef Name, const BindingsDesc &BndDesc,
                    const RayTracingPipelineCreateDesc &Desc) override {
+    const llvm::TimeTraceScope Scope("CreatePipeline", "DirectX ray tracing");
     if (!Desc.Library)
       return llvm::createStringError(std::errc::invalid_argument,
                                      "RayTracingPipelineCreateDesc.Library is "
@@ -2044,6 +2054,8 @@ public:
   llvm::Expected<std::unique_ptr<ShaderBindingTable>>
   createShaderBindingTable(const PipelineState &PSO,
                            const ShaderBindingTableDesc &Desc) override {
+    const llvm::TimeTraceScope Scope("PrepareCommands",
+                                     "DirectX shader binding table");
     if (!llvm::isa<DXRayTracingPipelineState>(&PSO))
       return llvm::createStringError(
           std::errc::invalid_argument,
@@ -2719,6 +2731,8 @@ public:
   llvm::Error createDescriptorHeaps(Pipeline &P,
                                     ComPtr<ID3D12DescriptorHeap> &DescHeap,
                                     ComPtr<ID3D12DescriptorHeap> &SamplerHeap) {
+    const llvm::TimeTraceScope Scope("PrepareCommands",
+                                     "DirectX descriptor heaps");
     if (P.getDescriptorCount() == 0)
       return llvm::Error::success();
 
@@ -2945,6 +2959,8 @@ public:
   void buildDescriptorTables(llvm::ArrayRef<DescriptorTable> DescTables,
                              const ComPtr<ID3D12DescriptorHeap> &DescHeap,
                              const ComPtr<ID3D12DescriptorHeap> &SamplerHeap) {
+    const llvm::TimeTraceScope Scope("PrepareCommands",
+                                     "DirectX descriptor tables");
     // Bind descriptors in descriptor tables.
     if (!DescHeap)
       return;
@@ -3046,6 +3062,7 @@ public:
   createComputeCommands(Pipeline &P, SharedInvocationState &IS,
                         const ComPtr<ID3D12DescriptorHeap> &DescHeap,
                         const ComPtr<ID3D12DescriptorHeap> &SamplerHeap) {
+    const llvm::TimeTraceScope Scope("PrepareCommands", "DirectX compute");
     const DXCommandBuffer &DXCB = llvm::cast<DXCommandBuffer>(*IS.CB);
 
     CD3DX12_GPU_DESCRIPTOR_HANDLE Handle, SamplerHandle;
@@ -3207,6 +3224,7 @@ public:
   createGraphicsCommands(Pipeline &P, SharedInvocationState &IS,
                          const ComPtr<ID3D12DescriptorHeap> &DescHeap,
                          const ComPtr<ID3D12DescriptorHeap> &SamplerHeap) {
+    const llvm::TimeTraceScope Scope("PrepareCommands", "DirectX graphics");
     const DXPipelineState &DXPipeline =
         llvm::cast<DXPipelineState>(*IS.Pipeline.get());
     const DXCommandBuffer &DXCB = llvm::cast<DXCommandBuffer>(*IS.CB);
@@ -3877,6 +3895,7 @@ llvm::Error DXComputeEncoder::dispatchRays(const PipelineState &PSO,
 
 llvm::Expected<offloadtest::SubmitResult> DXQueue::submit(
     llvm::SmallVector<std::unique_ptr<offloadtest::CommandBuffer>> CBs) {
+  const llvm::TimeTraceScope Scope("Submit", "DirectX");
   // Non-blocking: query how far the GPU has progressed and release
   // command buffers from completed submissions.
   {
@@ -3923,6 +3942,22 @@ llvm::Expected<offloadtest::SubmitResult> DXQueue::submit(
 llvm::Error offloadtest::initializeDX12Devices(
     const DeviceConfig Config,
     llvm::SmallVectorImpl<std::unique_ptr<Device>> &Devices) {
+  const llvm::TimeTraceScope Scope("InitializeBackend", "DirectX");
+#ifdef OFFLOADTEST_USE_WARP
+  static int ExecutableAnchor;
+  llvm::SmallString<256> WarpPath(
+      llvm::sys::fs::getMainExecutable(nullptr, &ExecutableAnchor));
+  llvm::sys::path::remove_filename(WarpPath);
+  llvm::sys::path::append(WarpPath, "WARP", "d3d10warp.dll");
+  std::string LoadError;
+  if (!llvm::sys::DynamicLibrary::getPermanentLibrary(WarpPath.c_str(),
+                                                      &LoadError)
+           .isValid())
+    return llvm::createStringError(std::errc::io_error,
+                                   "Failed to load WARP from '%s': %s",
+                                   WarpPath.c_str(), LoadError.c_str());
+#endif
+
 #ifdef _WIN32
   if (Config.EnableDebugLayer || Config.EnableValidationLayer) {
     ComPtr<ID3D12Debug1> Debug1;
