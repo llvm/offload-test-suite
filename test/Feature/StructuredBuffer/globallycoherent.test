@@ -1,0 +1,102 @@
+#--- source.hlsl
+
+// Tests cross-group payload reads through a globally coherent UAV.
+// The last group in each pair reads the other group's payload.
+// No group waits for another group to run.
+
+globallycoherent RWStructuredBuffer<uint> Data : register(u0);
+RWStructuredBuffer<uint> Ready : register(u1);
+RWStructuredBuffer<uint> Out : register(u2);
+
+[numthreads(1, 1, 1)]
+void main(uint3 Gid : SV_GroupID) {
+  uint Group = Gid.x;
+  uint Pair = Group / 2;
+  uint Other = Group ^ 1;
+
+  Data[Group] = Group + 1;
+
+  // Order the payload store before the completion signal.
+  DeviceMemoryBarrier();
+  uint Previous;
+  InterlockedAdd(Ready[Pair], 1u, Previous);
+
+  if (Previous == 1) {
+    // Order the payload load after both completion signals.
+    DeviceMemoryBarrier();
+    Out[Pair] = Data[Other] == Other + 1;
+  }
+}
+
+//--- pipeline.yaml
+
+---
+Shaders:
+  - Stage: Compute
+    Entry: main
+DispatchParameters:
+  DispatchGroupCount: [256, 1, 1]
+Buffers:
+  - Name: Data
+    Format: UInt32
+    Stride: 4
+    FillSize: 1024
+  - Name: Ready
+    Format: UInt32
+    Stride: 4
+    FillSize: 512
+  - Name: Out
+    Format: UInt32
+    Stride: 4
+    FillSize: 512
+  - Name: ExpectedReady
+    Format: UInt32
+    Stride: 4
+    FillSize: 512
+    FillValue: 2
+  - Name: ExpectedOut
+    Format: UInt32
+    Stride: 4
+    FillSize: 512
+    FillValue: 1
+Results:
+  - Result: TestGloballyCoherentPayload
+    Rule: BufferExact
+    Actual: Out
+    Expected: ExpectedOut
+  - Result: TestCompletionSignals
+    Rule: BufferExact
+    Actual: Ready
+    Expected: ExpectedReady
+DescriptorSets:
+  - Resources:
+    - Name: Data
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: Ready
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+    - Name: Out
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 2
+        Space: 0
+      VulkanBinding:
+        Binding: 2
+...
+#--- end
+
+# Unimplemented: https://github.com/llvm/llvm-project/issues/210427
+# XFAIL: Clang
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -T cs_6_5 -Fo %t.o %t/source.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o
