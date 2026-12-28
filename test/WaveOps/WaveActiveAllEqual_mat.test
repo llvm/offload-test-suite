@@ -1,0 +1,101 @@
+#--- source.hlsl
+
+// Checks equal, mixed, and constant inputs for each matrix element.
+StructuredBuffer<int> In : register(t0);
+RWStructuredBuffer<uint3> Out : register(u1);
+
+typedef matrix<int, ROWS, COLS> IntMatrix;
+typedef matrix<bool, ROWS, COLS> BoolMatrix;
+
+[numthreads(128, 1, 1)]
+void main(uint3 TID : SV_GroupThreadID) {
+  IntMatrix Equal;
+  IntMatrix Mixed;
+  for (uint Row = 0; Row < ROWS; ++Row)
+    for (uint Column = 0; Column < COLS; ++Column) {
+      uint Element = Row * COLS + Column;
+      Equal[Row][Column] = In[Element];
+      Mixed[Row][Column] = In[Element];
+      if (Element % 3 != 1)
+        Mixed[Row][Column] += WaveGetLaneIndex() % 2;
+    }
+
+  BoolMatrix EqualResult = WaveActiveAllEqual(Equal);
+  BoolMatrix MixedResult = WaveActiveAllEqual(Mixed);
+  BoolMatrix ConstantResult = WaveActiveAllEqual((IntMatrix)7);
+
+  bool EqualPassed = true;
+  bool MixedPassed = true;
+  bool ConstantPassed = true;
+  for (uint Row = 0; Row < ROWS; ++Row)
+    for (uint Column = 0; Column < COLS; ++Column) {
+      uint Element = Row * COLS + Column;
+      EqualPassed = EqualPassed && EqualResult[Row][Column];
+      MixedPassed =
+          MixedPassed && MixedResult[Row][Column] == (Element % 3 == 1);
+      ConstantPassed = ConstantPassed && ConstantResult[Row][Column];
+    }
+  Out[TID.x] = uint3(EqualPassed, MixedPassed, ConstantPassed);
+}
+
+//--- pipeline.yaml
+
+---
+Shaders:
+  - Stage: Compute
+    Entry: main
+Buffers:
+  - Name: In
+    Format: Int32
+    Stride: 4
+    Data: [ -3, 0, 5, 7, 11, -13, 17, 19, -23, 29, 31, -37, 41, 43, -47, 53 ]
+  - Name: Out
+    Format: UInt32
+    Stride: 12
+    # 128 threads * 3 results per thread * 4 bytes per result = 1536 bytes.
+    FillSize: 1536
+  - Name: Expected
+    Format: UInt32
+    Stride: 12
+    FillSize: 1536
+    FillValue: 1
+Results:
+  - Result: TestMatrices
+    Rule: BufferExact
+    Actual: Out
+    Expected: Expected
+DescriptorSets:
+  - Resources:
+    - Name: In
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: Out
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+...
+#--- end
+
+# Unimplemented: https://github.com/llvm/llvm-project/issues/184523
+# XFAIL: Clang
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -T cs_6_5 -fvk-use-dx-layout -DROWS=3 -DCOLS=2 \
+# RUN:   -Fo %t.o %t/source.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o
+# RUN: %dxc_target -T cs_6_5 -fvk-use-dx-layout -DROWS=2 -DCOLS=4 \
+# RUN:   -Fo %t.o %t/source.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o
+# RUN: %dxc_target -T cs_6_5 -fvk-use-dx-layout -DROWS=3 -DCOLS=1 \
+# RUN:   -Fo %t.o %t/source.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o
+# RUN: %dxc_target -T cs_6_5 -fvk-use-dx-layout -DROWS=4 -DCOLS=4 \
+# RUN:   -Fo %t.o %t/source.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o
